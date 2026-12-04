@@ -100,9 +100,11 @@ struct HwxSurface {
 }  // namespace
 
 std::string CompilerTarget(uint32_t chip) {
+  // H16 firmware accepts one program load per boot (H16_LOAD returns EBUSY
+  // afterwards, even once the first file is closed), and every fused
+  // partition and session needs its own load, so H16 is not offered.
   switch (chip) {
     case DRM_ANE_CHIP_H17: return "H17";
-    case DRM_ANE_CHIP_H16: return "H16G";
     default: return {};
   }
 }
@@ -160,7 +162,7 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
   std::vector<HwxSurface> surfaces;
   bool have_text = false, have_kernel = false, have_scratch = false;
   uint64_t text_size = 0, text_off = 0, kernel_vm = 0, scratch_vm = 0, scratch_size = 0;
-  size_t descriptor = 0;
+  size_t descriptor = 0, descriptor_size = 0;
   struct TensorInfo {
     uint32_t direction;
     uint64_t span;
@@ -179,7 +181,11 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
       *err = "truncated load command";
       return false;
     }
-    if (cmd == 0x19) {  // segment
+    if (cmd == 0x19) {  // segment: 72-byte header, then 80-byte sections
+      if (size < 72) {
+        *err = "truncated segment command";
+        return false;
+      }
       const std::string segment = cstr(hwx + pos + 8, 16);
       const uint64_t vmsize = rd64(hwx, pos + 32);
       const uint32_t prot = rd32(hwx, pos + 60);
@@ -222,10 +228,11 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
       }
     } else if (cmd == 4 && size >= 12 && rd32(hwx, pos + 8) == 4) {
       descriptor = pos;
+      descriptor_size = size;
     } else if (cmd == 4 && size >= 0x80 && rd32(hwx, pos + 8) == 3) {
       const uint32_t name_off = rd32(hwx, pos + 0x7c);
-      if (name_off < size) {
-        const uint64_t span = uint64_t(rd32(hwx, pos + 0x28)) * rd64(hwx, pos + 0x50);
+      uint64_t span = 0;
+      if (name_off < size && !__builtin_mul_overflow(uint64_t(rd32(hwx, pos + 0x28)), rd64(hwx, pos + 0x50), &span)) {
         tensors.push_back({cstr(hwx + pos + name_off, size - name_off), {rd32(hwx, pos + 0x14), span}});
       }
     } else if (cmd == 0x40 && size > 24) {
@@ -255,7 +262,7 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
     *err = "an H16 program has exactly one output";
     return false;
   }
-  if (text_off + text_size > len || text_size < 16 || text_size % 4) {
+  if (text_off > len || text_size > len - text_off || text_size < 16 || text_size % 4) {
     *err = "task stream outside the HWX";
     return false;
   }
@@ -354,12 +361,12 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
 
   std::vector<std::pair<uint32_t, uint32_t>> refs;
   for (uint32_t slot : slots) {
-    const size_t at = descriptor + 0x10ull * (slot + 1);
-    if (at + 8 > len) {
+    const size_t at = 0x10ull * (slot + 1);
+    if (at + 8 > descriptor_size) {
       *err = "BAR slot outside the program descriptor";
       return false;
     }
-    const uint64_t base = rd64(hwx, at);
+    const uint64_t base = rd64(hwx, descriptor + at);
     if (!base) continue;
     uint32_t tag = 0;
     for (const auto& s : surfaces)
@@ -405,6 +412,10 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
 
 std::unique_ptr<Program> Program::Load(const DeviceInfo& dev, const std::vector<uint8_t>& hwx,
                                        std::string* err) {
+  if (CompilerTarget(dev.chip).empty()) {
+    *err = "ANE chip H" + std::to_string(dev.chip) + " is not supported";
+    return nullptr;
+  }
   HwxSections sec;
   if (!BuildSections(hwx, &sec, err)) return nullptr;
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "json.h"
 
-#include <cstdlib>
+#include <charconv>
+#include <cmath>
 
 namespace aurora_ane {
 namespace {
@@ -43,7 +44,9 @@ struct Parser {
         case 'f': out->push_back('\f'); break;
         case 'u': {
           if (p + 4 > s.size()) return fail("bad unicode escape");
-          unsigned v = std::strtoul(s.substr(p, 4).c_str(), nullptr, 16);
+          unsigned v = 0;
+          const auto r = std::from_chars(s.data() + p, s.data() + p + 4, v, 16);
+          if (r.ec != std::errc() || r.ptr != s.data() + p + 4) return fail("bad unicode escape");
           p += 4;
           if (v < 0x80) {
             out->push_back(char(v));
@@ -115,11 +118,41 @@ struct Parser {
     if (c == 't') return v->kind = Json::Bool, v->b = true, lit("true");
     if (c == 'f') return v->kind = Json::Bool, v->b = false, lit("false");
     if (c == 'n') return v->kind = Json::Null, lit("null");
-    char* end = nullptr;
-    v->num = std::strtod(s.c_str() + p, &end);
-    if (end == s.c_str() + p) return fail("bad value");
+    return number(v);
+  }
+  // A JSON number (-?int[.frac][(e|E)[+-]digits]), converted without the
+  // process locale; nonfinite or out-of-range values are rejected.
+  bool number(Json* v) {
+    const size_t start = p;
+    auto digits = [&] {
+      const size_t from = p;
+      while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p;
+      return p > from;
+    };
+    if (p < s.size() && s[p] == '-') ++p;
+    if (p < s.size() && s[p] == '0') {
+      ++p;
+    } else if (!digits()) {
+      p = start;
+      return fail("bad value");
+    }
+    if (p < s.size() && s[p] == '.') {
+      ++p;
+      if (!digits()) return fail("bad number");
+    }
+    if (p < s.size() && (s[p] == 'e' || s[p] == 'E')) {
+      ++p;
+      if (p < s.size() && (s[p] == '+' || s[p] == '-')) ++p;
+      if (!digits()) return fail("bad number");
+    }
+    double d = 0;
+    const auto r = std::from_chars(s.data() + start, s.data() + p, d);
+    if (r.ec != std::errc() || r.ptr != s.data() + p || !std::isfinite(d)) {
+      p = start;
+      return fail("number out of range");
+    }
     v->kind = Json::Number;
-    p = end - s.c_str();
+    v->num = d;
     return true;
   }
 };
@@ -129,6 +162,12 @@ struct Parser {
 bool Json::Parse(const std::string& text, Json* out, std::string* err) {
   Parser ps{text, 0, {}};
   if (!ps.value(out, 0)) {
+    *err = ps.err;
+    return false;
+  }
+  ps.ws();
+  if (ps.p != text.size()) {
+    ps.fail("trailing data");
     *err = ps.err;
     return false;
   }

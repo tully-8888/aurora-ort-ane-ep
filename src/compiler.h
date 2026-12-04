@@ -24,6 +24,11 @@ struct SurfaceLayout {
   size_t plane = 0, row = 0, allocation = 0;
 };
 
+// One past the last byte that element (c-1, h-1, w-1) of the layout touches.
+// False when a dimension is not positive, a stride is not fp16-aligned or
+// too small for the dimension below it, or the arithmetic overflows.
+bool SurfaceExtent(const SurfaceLayout& l, size_t* end);
+
 struct Package {
   std::string key;  // sha256 of compiler identity, target, schedule, MIL, weights
   std::string dir;  // cache directory
@@ -35,7 +40,7 @@ struct Package {
 struct CompilerConfig {
   std::string compiler;   // mil-hwxc path
   std::string cache_dir;  // root, e.g. ~/.cache/aurora-ane-ep
-  std::string target;     // H17 / H16G
+  std::string target;     // H17
 };
 
 enum class CompileStatus { kOk, kRefused, kError };
@@ -54,5 +59,20 @@ CompileStatus CompileChain(const CompilerConfig& cfg, const std::vector<ConvLaye
 
 uint16_t FloatToHalf(float f);
 float HalfToFloat(uint16_t h);
+
+// Incremental SHA-256, hex digest.
+class Sha256 {
+ public:
+  Sha256();
+  ~Sha256();
+  Sha256(const Sha256&) = delete;
+  Sha256& operator=(const Sha256&) = delete;
+  void Update(const void* p, size_t n);
+  void Update(const std::string& s);  // length-prefixed
+  std::string Hex();
+
+ private:
+  void* ctx_;
+};
 
 }  // namespace aurora_ane

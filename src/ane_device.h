@@ -22,8 +22,8 @@ struct DeviceInfo {
 // ABI version 3. Returns false and sets *why when there is none.
 bool ProbeDevice(DeviceInfo* out, std::string* why);
 
-// mil-hwxc --target name for an ANE chip family, empty when the compiler has
-// no device-run backend for it.
+// mil-hwxc --target name for an ANE chip family the provider drives (H17),
+// empty otherwise.
 std::string CompilerTarget(uint32_t chip);
 
 // The four host-built H16_LOAD sections derived from one H16G/H17 HWX.

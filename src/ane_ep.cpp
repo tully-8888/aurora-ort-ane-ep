@@ -8,13 +8,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "ane_device.h"
@@ -37,9 +40,8 @@ namespace {
 constexpr const char* kEpName = "AppleANE";
 constexpr const char* kEpVendor = "Aurora";
 constexpr uint32_t kAppleVendorId = 0x106b;
-
-const OrtApi* g_ort = nullptr;
-const OrtEpApi* g_ep = nullptr;
+constexpr double kHalfMax = 65504.0;
+constexpr size_t kNoInput = SIZE_MAX;
 
 bool Verbose() {
   static const bool v = [] {
@@ -59,264 +61,387 @@ void Log(const char* fmt, ...) {
   va_end(ap);
 }
 
-OrtStatus* Fail(const std::string& msg) { return g_ort->CreateStatus(ORT_EP_FAIL, msg.c_str()); }
+OrtStatus* Fail(const OrtApi* ort, const std::string& msg) { return ort->CreateStatus(ORT_EP_FAIL, msg.c_str()); }
+
+// Runs an ABI callback body; an exception (allocation failure) becomes an
+// OrtStatus instead of crossing the noexcept boundary.
+template <typename F>
+OrtStatus* Guard(const OrtApi* ort, F&& body) noexcept {
+  try {
+    return body();
+  } catch (const std::exception& e) {
+    return ort->CreateStatus(ORT_EP_FAIL, e.what());
+  } catch (...) {
+    return ort->CreateStatus(ORT_EP_FAIL, "AppleANE: unknown exception");
+  }
+}
+
+// Releases ORT-owned temporaries through the API table they came from.
+struct OrtRelease {
+  const OrtApi* ort;
+  void operator()(OrtTensorTypeAndShapeInfo* p) const { ort->ReleaseTensorTypeAndShapeInfo(p); }
+  void operator()(OrtKeyValuePairs* p) const { ort->ReleaseKeyValuePairs(p); }
+  void operator()(OrtStatus* p) const { ort->ReleaseStatus(p); }
+};
+template <typename T>
+using OrtOwned = std::unique_ptr<T, OrtRelease>;
+
+bool IsFloatType(ONNXTensorElementDataType t) {
+  return t == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+}
+
+bool Positive32(int64_t v) { return v > 0 && v <= INT_MAX; }
 
 // ---------------------------------------------------------------------------
-// Graph helpers
+// Graph helpers, bound to the API table of the runtime that loaded the EP.
 
 struct TensorDesc {
   ONNXTensorElementDataType type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
   std::vector<int64_t> dims;
 };
 
-OrtStatus* DescribeValue(const OrtValueInfo* vi, TensorDesc* out, bool* ok) {
-  *ok = false;
-  const OrtTypeInfo* ti = nullptr;
-  RETURN_IF_STATUS(g_ort->GetValueInfoTypeInfo(vi, &ti));
-  if (!ti) return nullptr;
-  ONNXType onnx_type;
-  RETURN_IF_STATUS(g_ort->GetOnnxTypeFromTypeInfo(ti, &onnx_type));
-  if (onnx_type != ONNX_TYPE_TENSOR) return nullptr;
-  const OrtTensorTypeAndShapeInfo* tsi = nullptr;
-  RETURN_IF_STATUS(g_ort->CastTypeInfoToTensorInfo(ti, &tsi));
-  if (!tsi) return nullptr;
-  RETURN_IF_STATUS(g_ort->GetTensorElementType(tsi, &out->type));
-  size_t n = 0;
-  RETURN_IF_STATUS(g_ort->GetDimensionsCount(tsi, &n));
-  out->dims.assign(n, 0);
-  if (n) RETURN_IF_STATUS(g_ort->GetDimensions(tsi, out->dims.data(), n));
-  *ok = true;
-  return nullptr;
-}
+// A float or float16 tensor as floats, with its raw-bytes digest.
+struct FloatTensor {
+  std::vector<float> data;
+  std::vector<int64_t> dims;
+};
 
-std::string ValueName(const OrtValueInfo* vi) {
-  const char* name = nullptr;
-  if (!vi) return {};
-  OrtStatus* s = g_ort->GetValueInfoName(vi, &name);
-  if (s) {
-    g_ort->ReleaseStatus(s);
-    return {};
-  }
-  return name ? name : "";
-}
+struct GraphApi {
+  const OrtApi* ort;
 
-OrtStatus* NodeInputs(const OrtNode* node, std::vector<const OrtValueInfo*>* out) {
-  size_t n = 0;
-  RETURN_IF_STATUS(g_ort->Node_GetNumInputs(node, &n));
-  out->assign(n, nullptr);
-  if (n) RETURN_IF_STATUS(g_ort->Node_GetInputs(node, out->data(), n));
-  return nullptr;
-}
-
-OrtStatus* NodeOutputs(const OrtNode* node, std::vector<const OrtValueInfo*>* out) {
-  size_t n = 0;
-  RETURN_IF_STATUS(g_ort->Node_GetNumOutputs(node, &n));
-  out->assign(n, nullptr);
-  if (n) RETURN_IF_STATUS(g_ort->Node_GetOutputs(node, out->data(), n));
-  return nullptr;
-}
-
-OrtStatus* OpType(const OrtNode* node, std::string* op) {
-  const char* t = nullptr;
-  const char* d = nullptr;
-  RETURN_IF_STATUS(g_ort->Node_GetOperatorType(node, &t));
-  RETURN_IF_STATUS(g_ort->Node_GetDomain(node, &d));
-  const std::string domain = d ? d : "";
-  *op = (domain.empty() || domain == "ai.onnx") ? std::string(t ? t : "") : domain + "::" + (t ? t : "");
-  return nullptr;
-}
-
-// A constant initializer as floats (float or float16 storage).
-OrtStatus* ConstantFloats(const OrtValueInfo* vi, std::vector<float>* data, std::vector<int64_t>* dims,
-                          bool* ok) {
-  *ok = false;
-  if (!vi) return nullptr;
-  bool is_const = false;
-  RETURN_IF_STATUS(g_ort->ValueInfo_IsConstantInitializer(vi, &is_const));
-  if (!is_const) return nullptr;
-  const OrtValue* value = nullptr;
-  RETURN_IF_STATUS(g_ort->ValueInfo_GetInitializerValue(vi, &value));
-  if (!value) return nullptr;
-  OrtTensorTypeAndShapeInfo* tsi = nullptr;
-  RETURN_IF_STATUS(g_ort->GetTensorTypeAndShape(value, &tsi));
-  ONNXTensorElementDataType type;
-  size_t n = 0, count = 0;
-  OrtStatus* s = g_ort->GetTensorElementType(tsi, &type);
-  if (!s) s = g_ort->GetDimensionsCount(tsi, &n);
-  if (!s) {
-    dims->assign(n, 0);
-    if (n) s = g_ort->GetDimensions(tsi, dims->data(), n);
-  }
-  if (!s) s = g_ort->GetTensorShapeElementCount(tsi, &count);
-  g_ort->ReleaseTensorTypeAndShapeInfo(tsi);
-  if (s) return s;
-  const void* raw = nullptr;
-  RETURN_IF_STATUS(g_ort->GetTensorData(value, &raw));
-  if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-    const float* f = static_cast<const float*>(raw);
-    data->assign(f, f + count);
-  } else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-    const uint16_t* hbits = static_cast<const uint16_t*>(raw);
-    data->resize(count);
-    for (size_t i = 0; i < count; ++i) (*data)[i] = HalfToFloat(hbits[i]);
-  } else {
+  OrtStatus* DescribeValue(const OrtValueInfo* vi, TensorDesc* out, bool* ok) const {
+    *ok = false;
+    const OrtTypeInfo* ti = nullptr;
+    RETURN_IF_STATUS(ort->GetValueInfoTypeInfo(vi, &ti));
+    if (!ti) return nullptr;
+    ONNXType onnx_type;
+    RETURN_IF_STATUS(ort->GetOnnxTypeFromTypeInfo(ti, &onnx_type));
+    if (onnx_type != ONNX_TYPE_TENSOR) return nullptr;
+    const OrtTensorTypeAndShapeInfo* tsi = nullptr;
+    RETURN_IF_STATUS(ort->CastTypeInfoToTensorInfo(ti, &tsi));
+    if (!tsi) return nullptr;
+    RETURN_IF_STATUS(ort->GetTensorElementType(tsi, &out->type));
+    size_t n = 0;
+    RETURN_IF_STATUS(ort->GetDimensionsCount(tsi, &n));
+    out->dims.assign(n, 0);
+    if (n) RETURN_IF_STATUS(ort->GetDimensions(tsi, out->dims.data(), n));
+    *ok = true;
     return nullptr;
   }
-  *ok = true;
-  return nullptr;
-}
 
-OrtStatus* AttrInts(const OrtNode* node, const char* name, std::vector<int64_t>* out, bool* present) {
-  *present = false;
-  const OrtOpAttr* attr = nullptr;
-  OrtStatus* s = g_ort->Node_GetAttributeByName(node, name, &attr);
-  if (s) {  // ORT_NOT_FOUND: attribute not set
-    g_ort->ReleaseStatus(s);
+  std::string ValueName(const OrtValueInfo* vi) const {
+    const char* name = nullptr;
+    if (!vi) return {};
+    OrtOwned<OrtStatus> s(ort->GetValueInfoName(vi, &name), {ort});
+    if (s) return {};
+    return name ? name : "";
+  }
+
+  OrtStatus* NodeInputs(const OrtNode* node, std::vector<const OrtValueInfo*>* out) const {
+    size_t n = 0;
+    RETURN_IF_STATUS(ort->Node_GetNumInputs(node, &n));
+    out->assign(n, nullptr);
+    if (n) RETURN_IF_STATUS(ort->Node_GetInputs(node, out->data(), n));
     return nullptr;
   }
-  if (!attr) return nullptr;
-  size_t need = 0;
-  s = g_ort->ReadOpAttr(attr, ORT_OP_ATTR_INTS, nullptr, 0, &need);
-  if (s) g_ort->ReleaseStatus(s);
-  out->assign(need / sizeof(int64_t), 0);
-  if (need) RETURN_IF_STATUS(g_ort->ReadOpAttr(attr, ORT_OP_ATTR_INTS, out->data(), need, &need));
-  *present = true;
-  return nullptr;
-}
 
-OrtStatus* AttrInt(const OrtNode* node, const char* name, int64_t def, int64_t* out) {
-  *out = def;
-  const OrtOpAttr* attr = nullptr;
-  OrtStatus* s = g_ort->Node_GetAttributeByName(node, name, &attr);
-  if (s) {
-    g_ort->ReleaseStatus(s);
+  OrtStatus* NodeOutputs(const OrtNode* node, std::vector<const OrtValueInfo*>* out) const {
+    size_t n = 0;
+    RETURN_IF_STATUS(ort->Node_GetNumOutputs(node, &n));
+    out->assign(n, nullptr);
+    if (n) RETURN_IF_STATUS(ort->Node_GetOutputs(node, out->data(), n));
     return nullptr;
   }
-  if (!attr) return nullptr;
-  size_t got = 0;
-  return g_ort->ReadOpAttr(attr, ORT_OP_ATTR_INT, out, sizeof(*out), &got);
-}
 
-OrtStatus* AttrFloat(const OrtNode* node, const char* name, float def, float* out) {
-  *out = def;
-  const OrtOpAttr* attr = nullptr;
-  OrtStatus* s = g_ort->Node_GetAttributeByName(node, name, &attr);
-  if (s) {
-    g_ort->ReleaseStatus(s);
+  OrtStatus* OpType(const OrtNode* node, std::string* op) const {
+    const char* t = nullptr;
+    const char* d = nullptr;
+    RETURN_IF_STATUS(ort->Node_GetOperatorType(node, &t));
+    RETURN_IF_STATUS(ort->Node_GetDomain(node, &d));
+    const std::string domain = d ? d : "";
+    *op = (domain.empty() || domain == "ai.onnx") ? std::string(t ? t : "") : domain + "::" + (t ? t : "");
     return nullptr;
   }
-  if (!attr) return nullptr;
-  size_t got = 0;
-  return g_ort->ReadOpAttr(attr, ORT_OP_ATTR_FLOAT, out, sizeof(*out), &got);
-}
 
-OrtStatus* AttrString(const OrtNode* node, const char* name, const std::string& def, std::string* out) {
-  *out = def;
-  const OrtOpAttr* attr = nullptr;
-  OrtStatus* s = g_ort->Node_GetAttributeByName(node, name, &attr);
-  if (s) {
-    g_ort->ReleaseStatus(s);
+  // The execution provider a higher-priority EP already assigned the node
+  // to, empty when the node is free.
+  OrtStatus* AssignedEp(const OrtNode* node, std::string* ep) const {
+    const char* name = nullptr;
+    RETURN_IF_STATUS(ort->Node_GetEpName(node, &name));
+    *ep = name ? name : "";
     return nullptr;
   }
-  if (!attr) return nullptr;
-  size_t need = 0;
-  s = g_ort->ReadOpAttr(attr, ORT_OP_ATTR_STRING, nullptr, 0, &need);
-  if (s) g_ort->ReleaseStatus(s);
-  std::string buf(need, '\0');
-  if (need) RETURN_IF_STATUS(g_ort->ReadOpAttr(attr, ORT_OP_ATTR_STRING, buf.data(), need, &need));
-  while (!buf.empty() && buf.back() == '\0') buf.pop_back();
-  *out = buf;
-  return nullptr;
-}
 
-OrtStatus* Consumers(const OrtValueInfo* vi, std::vector<const OrtNode*>* out) {
-  size_t n = 0;
-  RETURN_IF_STATUS(g_ort->ValueInfo_GetValueNumConsumers(vi, &n));
-  out->assign(n, nullptr);
-  std::vector<int64_t> idx(n);
-  if (n) RETURN_IF_STATUS(g_ort->ValueInfo_GetValueConsumers(vi, out->data(), idx.data(), n));
-  return nullptr;
-}
+  // A tensor value as floats (float or float16 storage); *ok is false for
+  // any other element type.
+  OrtStatus* ValueFloats(const OrtValue* value, FloatTensor* out, bool* ok) const {
+    *ok = false;
+    OrtTensorTypeAndShapeInfo* raw_tsi = nullptr;
+    RETURN_IF_STATUS(ort->GetTensorTypeAndShape(value, &raw_tsi));
+    OrtOwned<OrtTensorTypeAndShapeInfo> tsi(raw_tsi, {ort});
+    ONNXTensorElementDataType type;
+    size_t n = 0, count = 0;
+    RETURN_IF_STATUS(ort->GetTensorElementType(tsi.get(), &type));
+    RETURN_IF_STATUS(ort->GetDimensionsCount(tsi.get(), &n));
+    out->dims.assign(n, 0);
+    if (n) RETURN_IF_STATUS(ort->GetDimensions(tsi.get(), out->dims.data(), n));
+    RETURN_IF_STATUS(ort->GetTensorShapeElementCount(tsi.get(), &count));
+    const void* raw = nullptr;
+    RETURN_IF_STATUS(ort->GetTensorData(value, &raw));
+    if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+      const float* f = static_cast<const float*>(raw);
+      out->data.assign(f, f + count);
+    } else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+      const uint16_t* hbits = static_cast<const uint16_t*>(raw);
+      out->data.resize(count);
+      for (size_t i = 0; i < count; ++i) out->data[i] = HalfToFloat(hbits[i]);
+    } else {
+      return nullptr;
+    }
+    *ok = true;
+    return nullptr;
+  }
 
-bool IsFloatType(ONNXTensorElementDataType t) {
-  return t == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || t == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
-}
+  // SHA-256 of a float/float16 tensor's element type, shape and bytes, and
+  // its data pointer.
+  OrtStatus* ValueDigest(const OrtValue* value, std::string* digest, const void** data) const {
+    OrtTensorTypeAndShapeInfo* raw_tsi = nullptr;
+    RETURN_IF_STATUS(ort->GetTensorTypeAndShape(value, &raw_tsi));
+    OrtOwned<OrtTensorTypeAndShapeInfo> tsi(raw_tsi, {ort});
+    ONNXTensorElementDataType type;
+    size_t n = 0, count = 0;
+    RETURN_IF_STATUS(ort->GetTensorElementType(tsi.get(), &type));
+    RETURN_IF_STATUS(ort->GetDimensionsCount(tsi.get(), &n));
+    std::vector<int64_t> dims(n);
+    if (n) RETURN_IF_STATUS(ort->GetDimensions(tsi.get(), dims.data(), n));
+    RETURN_IF_STATUS(ort->GetTensorShapeElementCount(tsi.get(), &count));
+    if (!IsFloatType(type)) return Fail(ort, "AppleANE: layer parameter is not a float tensor");
+    RETURN_IF_STATUS(ort->GetTensorData(value, data));
+    const size_t elem = type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ? 4 : 2;
+    Sha256 h;
+    const int32_t t = int32_t(type);
+    h.Update(&t, sizeof(t));
+    const uint64_t rank = n;
+    h.Update(&rank, sizeof(rank));
+    if (n) h.Update(dims.data(), n * sizeof(int64_t));
+    if (count) h.Update(*data, count * elem);
+    *digest = h.Hex();
+    return nullptr;
+  }
+
+  // A constant initializer's value, or null.
+  OrtStatus* ConstantValue(const OrtValueInfo* vi, const OrtValue** value) const {
+    *value = nullptr;
+    if (!vi) return nullptr;
+    bool is_const = false;
+    RETURN_IF_STATUS(ort->ValueInfo_IsConstantInitializer(vi, &is_const));
+    if (!is_const) return nullptr;
+    return ort->ValueInfo_GetInitializerValue(vi, value);
+  }
+
+  OrtStatus* ConstantFloats(const OrtValueInfo* vi, FloatTensor* out, bool* ok) const {
+    *ok = false;
+    const OrtValue* value = nullptr;
+    RETURN_IF_STATUS(ConstantValue(vi, &value));
+    if (!value) return nullptr;
+    return ValueFloats(value, out, ok);
+  }
+
+  OrtStatus* AttrInts(const OrtNode* node, const char* name, std::vector<int64_t>* out, bool* present) const {
+    *present = false;
+    const OrtOpAttr* attr = nullptr;
+    OrtOwned<OrtStatus> s(ort->Node_GetAttributeByName(node, name, &attr), {ort});
+    if (s || !attr) return nullptr;  // ORT_NOT_FOUND: attribute not set
+    size_t need = 0;
+    OrtOwned<OrtStatus> probe(ort->ReadOpAttr(attr, ORT_OP_ATTR_INTS, nullptr, 0, &need), {ort});
+    out->assign(need / sizeof(int64_t), 0);
+    if (need) RETURN_IF_STATUS(ort->ReadOpAttr(attr, ORT_OP_ATTR_INTS, out->data(), need, &need));
+    *present = true;
+    return nullptr;
+  }
+
+  OrtStatus* AttrInt(const OrtNode* node, const char* name, int64_t def, int64_t* out) const {
+    *out = def;
+    const OrtOpAttr* attr = nullptr;
+    OrtOwned<OrtStatus> s(ort->Node_GetAttributeByName(node, name, &attr), {ort});
+    if (s || !attr) return nullptr;
+    size_t got = 0;
+    return ort->ReadOpAttr(attr, ORT_OP_ATTR_INT, out, sizeof(*out), &got);
+  }
+
+  OrtStatus* AttrFloat(const OrtNode* node, const char* name, float def, float* out) const {
+    *out = def;
+    const OrtOpAttr* attr = nullptr;
+    OrtOwned<OrtStatus> s(ort->Node_GetAttributeByName(node, name, &attr), {ort});
+    if (s || !attr) return nullptr;
+    size_t got = 0;
+    return ort->ReadOpAttr(attr, ORT_OP_ATTR_FLOAT, out, sizeof(*out), &got);
+  }
+
+  OrtStatus* AttrString(const OrtNode* node, const char* name, const std::string& def, std::string* out) const {
+    *out = def;
+    const OrtOpAttr* attr = nullptr;
+    OrtOwned<OrtStatus> s(ort->Node_GetAttributeByName(node, name, &attr), {ort});
+    if (s || !attr) return nullptr;
+    size_t need = 0;
+    OrtOwned<OrtStatus> probe(ort->ReadOpAttr(attr, ORT_OP_ATTR_STRING, nullptr, 0, &need), {ort});
+    std::string buf(need, '\0');
+    if (need) RETURN_IF_STATUS(ort->ReadOpAttr(attr, ORT_OP_ATTR_STRING, buf.data(), need, &need));
+    while (!buf.empty() && buf.back() == '\0') buf.pop_back();
+    *out = buf;
+    return nullptr;
+  }
+
+  OrtStatus* Consumers(const OrtValueInfo* vi, std::vector<const OrtNode*>* out) const {
+    size_t n = 0;
+    RETURN_IF_STATUS(ort->ValueInfo_GetValueNumConsumers(vi, &n));
+    out->assign(n, nullptr);
+    std::vector<int64_t> idx(n);
+    if (n) RETURN_IF_STATUS(ort->ValueInfo_GetValueConsumers(vi, out->data(), idx.data(), n));
+    return nullptr;
+  }
+};
 
 // ---------------------------------------------------------------------------
 // Conv [+BN] [+Relu] layers
 
+// The initializers a layer's parameters come from, so the program can be
+// rebuilt from the tensors the session actually supplies.
+struct LayerParams {
+  const OrtValueInfo* w = nullptr;
+  const OrtValueInfo* b = nullptr;           // optional
+  const OrtValueInfo* bn[4] = {};            // scale, B, mean, var when BN is folded
+  float eps = 1e-5f;
+  bool has_bn = false;
+};
+
 struct ParsedConv {
   ConvLayer layer;
   std::vector<float> w, b;  // float, folded later
+  std::vector<int64_t> wdims;
+  LayerParams params;
   const OrtValueInfo* x = nullptr;
   const OrtValueInfo* y = nullptr;
   ONNXTensorElementDataType type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
 };
 
+bool InHalfRange(const std::vector<float>& v) {
+  for (float f : v)
+    if (!std::isfinite(f) || std::fabs(double(f)) > kHalfMax) return false;
+  return true;
+}
+
+// Checks conv weights and bias against the parsed geometry.
+bool ConvParamsValid(const ParsedConv& pc, const std::vector<int64_t>& wdims, const FloatTensor* bias) {
+  if (wdims != pc.wdims) return false;
+  if (bias && (bias->dims.size() != 1 || bias->dims[0] != pc.layer.cout)) return false;
+  return true;
+}
+
+// Folds y = scale * (x - mean) / sqrt(var + eps) + shift into the conv. The
+// conv is changed only when every denominator is positive and every folded
+// coefficient fits fp16; otherwise the BatchNormalization stays unfused.
+bool ApplyBatchNorm(ParsedConv* pc, const FloatTensor p[4], float eps) {
+  const int cout = pc->layer.cout;
+  for (int i = 0; i < 4; ++i)
+    if (p[i].dims.size() != 1 || p[i].dims[0] != cout || p[i].data.size() != size_t(cout)) return false;
+  const size_t per = pc->w.size() / size_t(cout);
+  std::vector<float> w(pc->w.size()), b(static_cast<size_t>(cout));
+  for (int o = 0; o < cout; ++o) {
+    const double denom = double(p[3].data[o]) + double(eps);
+    if (!std::isfinite(denom) || !(denom > 0)) return false;
+    const double scale = double(p[0].data[o]) / std::sqrt(denom);
+    if (!std::isfinite(scale)) return false;
+    for (size_t i = 0; i < per; ++i) {
+      const double v = double(pc->w[o * per + i]) * scale;
+      if (!std::isfinite(v) || std::fabs(v) > kHalfMax) return false;
+      w[o * per + i] = float(v);
+    }
+    const double bias0 = pc->b.empty() ? 0.0 : double(pc->b[o]);
+    const double v = (bias0 - double(p[2].data[o])) * scale + double(p[1].data[o]);
+    if (!std::isfinite(v) || std::fabs(v) > kHalfMax) return false;
+    b[o] = float(v);
+  }
+  pc->w.swap(w);
+  pc->b.swap(b);
+  return true;
+}
+
 // The engine pads SAME the TensorFlow way: total = max((out-1)*s + k - in, 0),
 // begin = total / 2, end = total - begin, out = ceil(in / s).
-OrtStatus* ParseConv(const OrtNode* node, ParsedConv* pc, std::string* why) {
+OrtStatus* ParseConv(const GraphApi& g, const OrtNode* node, ParsedConv* pc, std::string* why) {
   std::vector<const OrtValueInfo*> ins, outs;
-  RETURN_IF_STATUS(NodeInputs(node, &ins));
-  RETURN_IF_STATUS(NodeOutputs(node, &outs));
+  RETURN_IF_STATUS(g.NodeInputs(node, &ins));
+  RETURN_IF_STATUS(g.NodeOutputs(node, &outs));
   if (ins.size() < 2 || ins.size() > 3 || outs.size() != 1 || !ins[0] || !ins[1] || !outs[0]) {
     *why = "Conv arity";
     return nullptr;
   }
   TensorDesc xd, yd;
   bool ok = false;
-  RETURN_IF_STATUS(DescribeValue(ins[0], &xd, &ok));
+  RETURN_IF_STATUS(g.DescribeValue(ins[0], &xd, &ok));
   if (!ok) return *why = "Conv input type unknown", nullptr;
-  RETURN_IF_STATUS(DescribeValue(outs[0], &yd, &ok));
+  RETURN_IF_STATUS(g.DescribeValue(outs[0], &yd, &ok));
   if (!ok) return *why = "Conv output type unknown", nullptr;
   if (!IsFloatType(xd.type) || yd.type != xd.type) return *why = "Conv dtype not float/float16", nullptr;
   if (xd.dims.size() != 4 || yd.dims.size() != 4) return *why = "Conv not 2D", nullptr;
   for (int i = 0; i < 4; ++i)
-    if (xd.dims[i] <= 0 || yd.dims[i] <= 0) return *why = "Conv shape not static", nullptr;
+    if (!Positive32(xd.dims[i]) || !Positive32(yd.dims[i])) return *why = "Conv shape not static", nullptr;
   if (xd.dims[0] != 1) return *why = "batch != 1", nullptr;
 
   bool is_init = false;
-  RETURN_IF_STATUS(g_ort->ValueInfo_IsConstantInitializer(ins[0], &is_init));
+  RETURN_IF_STATUS(g.ort->ValueInfo_IsConstantInitializer(ins[0], &is_init));
   if (is_init) return *why = "Conv input is a constant", nullptr;
 
-  std::vector<int64_t> wdims, bdims;
-  RETURN_IF_STATUS(ConstantFloats(ins[1], &pc->w, &wdims, &ok));
-  if (!ok || wdims.size() != 4) return *why = "Conv weight not a constant float tensor", nullptr;
-  if (ins.size() == 3 && ins[2]) {
-    RETURN_IF_STATUS(ConstantFloats(ins[2], &pc->b, &bdims, &ok));
-    if (!ok || bdims.size() != 1 || bdims[0] != wdims[0]) return *why = "Conv bias not constant", nullptr;
+  FloatTensor wt, bt;
+  RETURN_IF_STATUS(g.ConstantFloats(ins[1], &wt, &ok));
+  if (!ok || wt.dims.size() != 4) return *why = "Conv weight not a constant float tensor", nullptr;
+  for (int64_t d : wt.dims)
+    if (!Positive32(d)) return *why = "Conv weight shape", nullptr;
+  const bool has_bias = ins.size() == 3 && ins[2];
+  if (has_bias) {
+    RETURN_IF_STATUS(g.ConstantFloats(ins[2], &bt, &ok));
+    if (!ok || bt.dims.size() != 1 || bt.dims[0] != wt.dims[0]) return *why = "Conv bias not constant", nullptr;
   }
 
   int64_t group = 1;
-  RETURN_IF_STATUS(AttrInt(node, "group", 1, &group));
+  RETURN_IF_STATUS(g.AttrInt(node, "group", 1, &group));
   std::vector<int64_t> strides{1, 1}, dil{1, 1}, pads{0, 0, 0, 0}, ks;
   bool present;
-  RETURN_IF_STATUS(AttrInts(node, "strides", &strides, &present));
+  RETURN_IF_STATUS(g.AttrInts(node, "strides", &strides, &present));
   if (!present) strides = {1, 1};
-  RETURN_IF_STATUS(AttrInts(node, "dilations", &dil, &present));
+  RETURN_IF_STATUS(g.AttrInts(node, "dilations", &dil, &present));
   if (!present) dil = {1, 1};
-  RETURN_IF_STATUS(AttrInts(node, "pads", &pads, &present));
+  RETURN_IF_STATUS(g.AttrInts(node, "pads", &pads, &present));
   if (!present) pads = {0, 0, 0, 0};
-  RETURN_IF_STATUS(AttrInts(node, "kernel_shape", &ks, &present));
+  RETURN_IF_STATUS(g.AttrInts(node, "kernel_shape", &ks, &present));
   std::string auto_pad;
-  RETURN_IF_STATUS(AttrString(node, "auto_pad", "NOTSET", &auto_pad));
+  RETURN_IF_STATUS(g.AttrString(node, "auto_pad", "NOTSET", &auto_pad));
 
   const int64_t cin = xd.dims[1], H = xd.dims[2], W = xd.dims[3];
-  const int64_t cout = wdims[0], kh = wdims[2], kw = wdims[3];
+  const int64_t cout = wt.dims[0], kh = wt.dims[2], kw = wt.dims[3];
   if (strides.size() != 2 || dil.size() != 2 || pads.size() != 4) return *why = "Conv attribute rank", nullptr;
   if (present && (ks.size() != 2 || ks[0] != kh || ks[1] != kw)) return *why = "kernel_shape mismatch", nullptr;
   if (kh != kw) return *why = "non-square kernel", nullptr;
-  if (strides[0] != strides[1]) return *why = "non-square stride", nullptr;
+  if (!Positive32(strides[0]) || strides[0] != strides[1]) return *why = "stride not positive and square", nullptr;
   if (dil[0] != 1 || dil[1] != 1) return *why = "dilation", nullptr;
-  if (group < 1 || cin % group || wdims[1] != cin / group) return *why = "group shape", nullptr;
+  if (!Positive32(group) || cin % group || wt.dims[1] != cin / group) return *why = "group shape", nullptr;
   if (!(group == 1 || (group == cin && cout == cin))) return *why = "grouped (non-depthwise) conv", nullptr;
   if (yd.dims[1] != cout) return *why = "Conv output channels", nullptr;
+  size_t wcount = 1;
+  for (int64_t d : wt.dims)
+    if (__builtin_mul_overflow(wcount, size_t(d), &wcount)) return *why = "Conv weight too large", nullptr;
+  if (wcount != wt.data.size()) return *why = "Conv weight size", nullptr;
+  if (!InHalfRange(wt.data) || (has_bias && !InHalfRange(bt.data)))
+    return *why = "Conv parameters outside the fp16 range", nullptr;
 
+  // All operands are positive and at most INT_MAX, so nothing below can
+  // overflow int64: (out - 1) * s <= in - 1.
   const int64_t s = strides[0], k = kh;
   const int64_t in_hw[2] = {H, W};
   int64_t eff[4];
   for (int a = 0; a < 2; ++a) {
-    const int64_t out = (in_hw[a] + s - 1) / s;
+    const int64_t out = in_hw[a] / s + (in_hw[a] % s != 0);
     const int64_t total = std::max<int64_t>((out - 1) * s + k - in_hw[a], 0);
     const int64_t begin = total / 2, end = total - begin;
     if (yd.dims[2 + a] != out) return *why = "output size is not ceil(in/stride)", nullptr;
@@ -344,41 +469,44 @@ OrtStatus* ParseConv(const OrtNode* node, ParsedConv* pc, std::string* why) {
   L.in_w = int(W);
   L.out_h = int(yd.dims[2]);
   L.out_w = int(yd.dims[3]);
+  pc->w = std::move(wt.data);
+  pc->b = std::move(bt.data);
+  pc->wdims = wt.dims;
+  pc->params.w = ins[1];
+  pc->params.b = has_bias ? ins[2] : nullptr;
   pc->x = ins[0];
   pc->y = outs[0];
   pc->type = xd.type;
   return nullptr;
 }
 
-// Folds y = scale * (x - mean) / sqrt(var + eps) + shift into the conv.
-OrtStatus* FoldBatchNorm(const OrtNode* bn, ParsedConv* pc, bool* ok) {
+// Folds an inference-mode BatchNormalization that reads the conv's result.
+OrtStatus* FoldBatchNorm(const GraphApi& g, const OrtNode* bn, ParsedConv* pc, bool* ok) {
   *ok = false;
   std::vector<const OrtValueInfo*> ins, outs;
-  RETURN_IF_STATUS(NodeInputs(bn, &ins));
-  RETURN_IF_STATUS(NodeOutputs(bn, &outs));
-  if (ins.size() != 5 || outs.empty() || !outs[0]) return nullptr;
+  RETURN_IF_STATUS(g.NodeInputs(bn, &ins));
+  RETURN_IF_STATUS(g.NodeOutputs(bn, &outs));
+  if (ins.size() != 5 || !ins[0] || outs.empty() || !outs[0]) return nullptr;
+  if (g.ValueName(ins[0]) != g.ValueName(pc->y)) return nullptr;
   for (size_t i = 1; i < outs.size(); ++i)
-    if (outs[i] && !ValueName(outs[i]).empty()) return nullptr;  // training outputs
-  int64_t training = 0;
-  RETURN_IF_STATUS(AttrInt(bn, "training_mode", 0, &training));
+    if (outs[i] && !g.ValueName(outs[i]).empty()) return nullptr;  // training outputs
+  int64_t training = 0, spatial = 1;
+  RETURN_IF_STATUS(g.AttrInt(bn, "training_mode", 0, &training));
   if (training) return nullptr;
+  RETURN_IF_STATUS(g.AttrInt(bn, "spatial", 1, &spatial));  // opset < 9
+  if (spatial != 1) return nullptr;
   float eps = 1e-5f;
-  RETURN_IF_STATUS(AttrFloat(bn, "epsilon", 1e-5f, &eps));
-  std::vector<float> p[4];
-  std::vector<int64_t> d;
+  RETURN_IF_STATUS(g.AttrFloat(bn, "epsilon", 1e-5f, &eps));
+  FloatTensor p[4];
   for (int i = 0; i < 4; ++i) {
     bool c = false;
-    RETURN_IF_STATUS(ConstantFloats(ins[1 + i], &p[i], &d, &c));
-    if (!c || p[i].size() != size_t(pc->layer.cout)) return nullptr;
+    RETURN_IF_STATUS(g.ConstantFloats(ins[1 + i], &p[i], &c));
+    if (!c) return nullptr;
   }
-  const int cout = pc->layer.cout;
-  const size_t per = pc->w.size() / cout;
-  if (pc->b.empty()) pc->b.assign(cout, 0.f);
-  for (int o = 0; o < cout; ++o) {
-    const double scale = double(p[0][o]) / std::sqrt(double(p[3][o]) + double(eps));
-    for (size_t i = 0; i < per; ++i) pc->w[o * per + i] = float(pc->w[o * per + i] * scale);
-    pc->b[o] = float((double(pc->b[o]) - double(p[2][o])) * scale + double(p[1][o]));
-  }
+  if (!ApplyBatchNorm(pc, p, eps)) return nullptr;
+  pc->params.has_bn = true;
+  pc->params.eps = eps;
+  for (int i = 0; i < 4; ++i) pc->params.bn[i] = ins[1 + i];
   pc->y = outs[0];
   *ok = true;
   return nullptr;
@@ -401,29 +529,36 @@ struct GraphLayer {
   ParsedConv pc;
 };
 
-// Starting at a Conv, absorb a BatchNormalization and a Relu that are the
-// sole consumers of the value before them.
-OrtStatus* GrowLayer(const OrtNode* conv, GraphLayer* gl, bool* ok, std::string* why) {
+// Starting at a free Conv, absorb a BatchNormalization and a Relu that are
+// the sole consumers of the value before them and that no other execution
+// provider has taken.
+OrtStatus* GrowLayer(const GraphApi& g, const OrtNode* conv, GraphLayer* gl, bool* ok, std::string* why) {
   *ok = false;
-  RETURN_IF_STATUS(ParseConv(conv, &gl->pc, why));
+  std::string ep;
+  RETURN_IF_STATUS(g.AssignedEp(conv, &ep));
+  if (!ep.empty()) return *why = "assigned to " + ep, nullptr;
+  RETURN_IF_STATUS(ParseConv(g, conv, &gl->pc, why));
   if (!gl->pc.x) return nullptr;
   gl->nodes = {conv};
   for (const char* next : {"BatchNormalization", "Relu"}) {
     bool is_out = false;
-    RETURN_IF_STATUS(g_ort->ValueInfo_IsGraphOutput(gl->pc.y, &is_out));
+    RETURN_IF_STATUS(g.ort->ValueInfo_IsGraphOutput(gl->pc.y, &is_out));
     if (is_out) break;
     std::vector<const OrtNode*> cons;
-    RETURN_IF_STATUS(Consumers(gl->pc.y, &cons));
+    RETURN_IF_STATUS(g.Consumers(gl->pc.y, &cons));
     if (cons.size() != 1 || !cons[0]) break;
+    RETURN_IF_STATUS(g.AssignedEp(cons[0], &ep));
+    if (!ep.empty()) break;
     std::string op;
-    RETURN_IF_STATUS(OpType(cons[0], &op));
+    RETURN_IF_STATUS(g.OpType(cons[0], &op));
     if (op == "BatchNormalization" && std::strcmp(next, "BatchNormalization") == 0) {
       bool folded = false;
-      RETURN_IF_STATUS(FoldBatchNorm(cons[0], &gl->pc, &folded));
-      if (folded) gl->nodes.push_back(cons[0]);
+      RETURN_IF_STATUS(FoldBatchNorm(g, cons[0], &gl->pc, &folded));
+      if (!folded) break;
+      gl->nodes.push_back(cons[0]);
     } else if (op == "Relu" && std::strcmp(next, "Relu") == 0) {
       std::vector<const OrtValueInfo*> outs;
-      RETURN_IF_STATUS(NodeOutputs(cons[0], &outs));
+      RETURN_IF_STATUS(g.NodeOutputs(cons[0], &outs));
       if (outs.size() != 1 || !outs[0]) break;
       gl->pc.layer.relu = true;
       gl->pc.y = outs[0];
@@ -438,8 +573,33 @@ OrtStatus* GrowLayer(const OrtNode* conv, GraphLayer* gl, bool* ok, std::string*
 // ---------------------------------------------------------------------------
 // Compute
 
-struct FusedKernel {
+// One initializer the program was specialized from: the fused node input
+// that carries the session's tensor, and the digest of the tensor the
+// current program was built from.
+struct KernelParam {
   std::string name;
+  size_t input = kNoInput;
+  std::string digest;
+  const void* data = nullptr;  // data pointer last verified
+  FloatTensor fallback;        // the graph tensor, kept only when there is no input
+};
+
+// How to rebuild one layer: its geometry and indices into the parameters.
+struct LayerRecipe {
+  ConvLayer geometry;  // no weights
+  std::vector<int64_t> wdims;
+  int w = -1, b = -1, bn[4] = {-1, -1, -1, -1};
+  float eps = 1e-5f;
+};
+
+struct FusedKernel {
+  const OrtApi* ort = nullptr;
+  std::string name;
+  CompilerConfig cfg;
+  DeviceInfo device;
+  std::vector<LayerRecipe> recipe;
+  std::vector<KernelParam> params;
+  bool params_verified = false;
   Package pkg;
   std::unique_ptr<Program> program;
   uint32_t in_surface = 0, out_surface = 0;
@@ -449,12 +609,39 @@ struct FusedKernel {
   std::atomic<uint64_t> runs{0};
 };
 
+// Compiles and loads a layer chain for kernel k into the out-parameters.
+OrtStatus* BuildProgram(const FusedKernel& k, const std::vector<ConvLayer>& layers, Package* pkg,
+                        std::unique_ptr<Program>* program, uint32_t* in_surface, uint32_t* out_surface) {
+  const OrtApi* ort = k.ort;
+  std::string msg;
+  if (CompileChain(k.cfg, layers, pkg, &msg) != CompileStatus::kOk) return Fail(ort, "Compile " + k.name + ": " + msg);
+  *program = Program::Load(k.device, pkg->hwx, &msg);
+  if (!*program) return Fail(ort, "Load " + k.name + " (" + pkg->dir + "): " + msg);
+  bool have_in = false, have_out = false;
+  for (uint32_t s = 0; s < (*program)->surface_count(); ++s) {
+    if ((*program)->is_output(s)) {
+      *out_surface = s;
+      have_out = true;
+    } else if (!have_in) {
+      *in_surface = s;
+      have_in = true;
+    } else {
+      return Fail(ort, k.name + ": program has more than one input surface");
+    }
+  }
+  size_t in_end = 0, out_end = 0;
+  if (!have_in || !have_out || !SurfaceExtent(pkg->input, &in_end) || !SurfaceExtent(pkg->output, &out_end) ||
+      (*program)->surface_size(*in_surface) < in_end || (*program)->surface_size(*out_surface) < out_end)
+    return Fail(ort, k.name + ": loaded surfaces do not match the package layout");
+  return nullptr;
+}
+
 template <typename T>
 void PackRows(const T* src, const SurfaceLayout& L, uint8_t* dst) {
   for (int c = 0; c < L.c; ++c)
     for (int h = 0; h < L.h; ++h) {
       const T* s = src + (size_t(c) * L.h + h) * L.w;
-      uint16_t* d = reinterpret_cast<uint16_t*>(dst + c * L.plane + h * L.row);
+      uint16_t* d = reinterpret_cast<uint16_t*>(dst + size_t(c) * L.plane + size_t(h) * L.row);
       if constexpr (std::is_same_v<T, uint16_t>) {
         std::memcpy(d, s, size_t(L.w) * 2);
       } else {
@@ -468,7 +655,7 @@ template <typename T>
 void UnpackRows(const uint8_t* src, const SurfaceLayout& L, T* dst) {
   for (int c = 0; c < L.c; ++c)
     for (int h = 0; h < L.h; ++h) {
-      const uint16_t* s = reinterpret_cast<const uint16_t*>(src + c * L.plane + h * L.row);
+      const uint16_t* s = reinterpret_cast<const uint16_t*>(src + size_t(c) * L.plane + size_t(h) * L.row);
       T* d = dst + (size_t(c) * L.h + h) * L.w;
       if constexpr (std::is_same_v<T, uint16_t>) {
         std::memcpy(d, s, size_t(L.w) * 2);
@@ -496,47 +683,135 @@ struct AneNodeComputeInfo : OrtNodeComputeInfo {
   }
   static void ORT_API_CALL ReleaseStateImpl(OrtNodeComputeInfo*, void*) noexcept {}
 
+  // A parameter tensor as floats: the session's input, or the graph copy.
+  static OrtStatus* ParamFloats(FusedKernel* k, OrtKernelContext* ctx, int index, FloatTensor* out) {
+    KernelParam& p = k->params[size_t(index)];
+    if (p.input == kNoInput) {
+      *out = p.fallback;
+      return nullptr;
+    }
+    const OrtValue* v = nullptr;
+    RETURN_IF_STATUS(k->ort->KernelContext_GetInput(ctx, p.input, &v));
+    bool ok = false;
+    RETURN_IF_STATUS(GraphApi{k->ort}.ValueFloats(v, out, &ok));
+    if (!ok) return Fail(k->ort, k->name + ": parameter " + p.name + " is not a float tensor");
+    return nullptr;
+  }
+
+  // Rebuilds the program from the parameter tensors the session supplies.
+  static OrtStatus* Respecialize(FusedKernel* k, OrtKernelContext* ctx) {
+    std::vector<ConvLayer> layers;
+    for (const LayerRecipe& r : k->recipe) {
+      ParsedConv pc;
+      pc.layer = r.geometry;
+      pc.wdims = r.wdims;
+      FloatTensor wt, bt;
+      RETURN_IF_STATUS(ParamFloats(k, ctx, r.w, &wt));
+      if (r.b >= 0) RETURN_IF_STATUS(ParamFloats(k, ctx, r.b, &bt));
+      if (!ConvParamsValid(pc, wt.dims, r.b >= 0 ? &bt : nullptr) || !InHalfRange(wt.data) ||
+          (r.b >= 0 && !InHalfRange(bt.data)))
+        return Fail(k->ort, k->name + ": session Conv parameters do not fit the compiled layer");
+      pc.w = std::move(wt.data);
+      pc.b = std::move(bt.data);
+      if (r.bn[0] >= 0) {
+        FloatTensor p[4];
+        for (int i = 0; i < 4; ++i) RETURN_IF_STATUS(ParamFloats(k, ctx, r.bn[i], &p[i]));
+        if (!ApplyBatchNorm(&pc, p, r.eps))
+          return Fail(k->ort, k->name + ": session BatchNormalization parameters cannot be folded in fp16");
+      }
+      Finalize(&pc);
+      layers.push_back(std::move(pc.layer));
+    }
+    Package pkg;
+    std::unique_ptr<Program> program;
+    uint32_t in_surface = 0, out_surface = 0;
+    RETURN_IF_STATUS(BuildProgram(*k, layers, &pkg, &program, &in_surface, &out_surface));
+    k->pkg = std::move(pkg);
+    k->program = std::move(program);
+    k->in_surface = in_surface;
+    k->out_surface = out_surface;
+    Log("%s: rebuilt from the session's initializers (cache %s)", k->name.c_str(), k->pkg.key.substr(0, 16).c_str());
+    return nullptr;
+  }
+
+  // Confirms the program matches the session's parameter tensors (which
+  // OrtApi::AddInitializer can replace), rebuilding it when they differ.
+  // After the first run only changed data pointers are hashed again.
+  static OrtStatus* VerifyParams(FusedKernel* k, OrtKernelContext* ctx) {
+    const GraphApi g{k->ort};
+    bool changed = false;
+    std::vector<std::pair<std::string, const void*>> seen(k->params.size());
+    for (size_t i = 0; i < k->params.size(); ++i) {
+      KernelParam& p = k->params[i];
+      if (p.input == kNoInput) continue;
+      const OrtValue* v = nullptr;
+      RETURN_IF_STATUS(k->ort->KernelContext_GetInput(ctx, p.input, &v));
+      const void* data = nullptr;
+      RETURN_IF_STATUS(k->ort->GetTensorData(v, &data));
+      if (k->params_verified && data == p.data) {
+        seen[i] = {p.digest, data};
+        continue;
+      }
+      std::string digest;
+      RETURN_IF_STATUS(g.ValueDigest(v, &digest, &data));
+      if (digest != p.digest) changed = true;
+      seen[i] = {digest, data};
+    }
+    if (changed) RETURN_IF_STATUS(Respecialize(k, ctx));
+    for (size_t i = 0; i < k->params.size(); ++i)
+      if (k->params[i].input != kNoInput) {
+        k->params[i].digest = seen[i].first;
+        k->params[i].data = seen[i].second;
+      }
+    k->params_verified = true;
+    return nullptr;
+  }
+
   static OrtStatus* ORT_API_CALL ComputeImpl(OrtNodeComputeInfo*, void* state, OrtKernelContext* ctx) noexcept {
     FusedKernel* k = static_cast<FusedKernel*>(state);
-    const OrtValue* in = nullptr;
-    RETURN_IF_STATUS(g_ort->KernelContext_GetInput(ctx, k->input_index, &in));
-    OrtTensorTypeAndShapeInfo* tsi = nullptr;
-    RETURN_IF_STATUS(g_ort->GetTensorTypeAndShape(in, &tsi));
-    size_t n = 0;
-    std::vector<int64_t> dims;
-    OrtStatus* s = g_ort->GetDimensionsCount(tsi, &n);
-    if (!s) {
-      dims.resize(n);
-      s = g_ort->GetDimensions(tsi, dims.data(), n);
-    }
-    g_ort->ReleaseTensorTypeAndShapeInfo(tsi);
-    if (s) return s;
-    const SurfaceLayout& li = k->pkg.input;
-    const SurfaceLayout& lo = k->pkg.output;
-    if (dims != std::vector<int64_t>{1, li.c, li.h, li.w}) return Fail(k->name + ": input shape changed");
-    const void* src = nullptr;
-    RETURN_IF_STATUS(g_ort->GetTensorData(in, &src));
-    const int64_t out_dims[4] = {1, lo.c, lo.h, lo.w};
-    OrtValue* out = nullptr;
-    RETURN_IF_STATUS(g_ort->KernelContext_GetOutput(ctx, 0, out_dims, 4, &out));
-    void* dst = nullptr;
-    RETURN_IF_STATUS(g_ort->GetTensorMutableData(out, &dst));
+    const OrtApi* ort = k->ort;
+    return Guard(ort, [&]() -> OrtStatus* {
+      const OrtValue* in = nullptr;
+      RETURN_IF_STATUS(ort->KernelContext_GetInput(ctx, k->input_index, &in));
+      OrtTensorTypeAndShapeInfo* raw_tsi = nullptr;
+      RETURN_IF_STATUS(ort->GetTensorTypeAndShape(in, &raw_tsi));
+      OrtOwned<OrtTensorTypeAndShapeInfo> tsi(raw_tsi, {ort});
+      ONNXTensorElementDataType type;
+      size_t n = 0;
+      RETURN_IF_STATUS(ort->GetTensorElementType(tsi.get(), &type));
+      RETURN_IF_STATUS(ort->GetDimensionsCount(tsi.get(), &n));
+      std::vector<int64_t> dims(n);
+      if (n) RETURN_IF_STATUS(ort->GetDimensions(tsi.get(), dims.data(), n));
+      if (type != k->type) return Fail(ort, k->name + ": input element type changed");
 
-    std::lock_guard<std::mutex> lock(k->mu);
-    uint8_t* in_surface = k->program->data(k->in_surface);
-    const uint8_t* out_surface = k->program->data(k->out_surface);
-    if (k->type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
-      PackRows(static_cast<const uint16_t*>(src), li, in_surface);
-    else
-      PackRows(static_cast<const float*>(src), li, in_surface);
-    std::string err;
-    if (!k->program->Execute(&err)) return Fail(k->name + ": " + err);
-    if (k->type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
-      UnpackRows(out_surface, lo, static_cast<uint16_t*>(dst));
-    else
-      UnpackRows(out_surface, lo, static_cast<float*>(dst));
-    k->runs.fetch_add(1, std::memory_order_relaxed);
-    return nullptr;
+      std::lock_guard<std::mutex> lock(k->mu);
+      RETURN_IF_STATUS(VerifyParams(k, ctx));
+      const SurfaceLayout& li = k->pkg.input;
+      const SurfaceLayout& lo = k->pkg.output;
+      if (dims != std::vector<int64_t>{1, li.c, li.h, li.w}) return Fail(ort, k->name + ": input shape changed");
+      const void* src = nullptr;
+      RETURN_IF_STATUS(ort->GetTensorData(in, &src));
+      const int64_t out_dims[4] = {1, lo.c, lo.h, lo.w};
+      OrtValue* out = nullptr;
+      RETURN_IF_STATUS(ort->KernelContext_GetOutput(ctx, 0, out_dims, 4, &out));
+      void* dst = nullptr;
+      RETURN_IF_STATUS(ort->GetTensorMutableData(out, &dst));
+
+      uint8_t* in_surface = k->program->data(k->in_surface);
+      const uint8_t* out_surface = k->program->data(k->out_surface);
+      if (k->type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
+        PackRows(static_cast<const uint16_t*>(src), li, in_surface);
+      else
+        PackRows(static_cast<const float*>(src), li, in_surface);
+      std::string err;
+      if (!k->program->Execute(&err)) return Fail(ort, k->name + ": " + err);
+      if (k->type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
+        UnpackRows(out_surface, lo, static_cast<uint16_t*>(dst));
+      else
+        UnpackRows(out_surface, lo, static_cast<float*>(dst));
+      k->runs.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
+    });
   }
 };
 
@@ -546,14 +821,19 @@ struct AneNodeComputeInfo : OrtNodeComputeInfo {
 class AneEpFactory;
 
 struct AneEp : OrtEp {
+  const OrtApi* ort;
+  const OrtEpApi* ep_api;
   AneEpFactory* factory;
   DeviceInfo device;
   CompilerConfig cfg;
+  bool context_enable;
   const OrtLogger* logger;
   std::vector<std::shared_ptr<FusedKernel>> kernels;
 
-  AneEp(AneEpFactory* f, const DeviceInfo& dev, CompilerConfig c, const OrtLogger* lg)
-      : OrtEp{}, factory(f), device(dev), cfg(std::move(c)), logger(lg) {
+  AneEp(const OrtApi* api, const OrtEpApi* epapi, AneEpFactory* f, const DeviceInfo& dev, CompilerConfig c,
+        bool ctx_enable, const OrtLogger* lg)
+      : OrtEp{}, ort(api), ep_api(epapi), factory(f), device(dev), cfg(std::move(c)), context_enable(ctx_enable),
+        logger(lg) {
     ort_version_supported = ORT_API_VERSION;
     GetName = GetNameImpl;
     GetCapability = GetCapabilityImpl;
@@ -608,10 +888,21 @@ struct AneEp : OrtEp {
   static OrtStatus* ORT_API_CALL GetCapabilityImpl(OrtEp* self_base, const OrtGraph* graph,
                                                    OrtEpGraphSupportInfo* info) noexcept {
     AneEp* self = static_cast<AneEp*>(self_base);
+    return Guard(self->ort, [&] { return self->GetCapabilityBody(graph, info); });
+  }
+
+  OrtStatus* GetCapabilityBody(const OrtGraph* graph, OrtEpGraphSupportInfo* info) {
+    const GraphApi g{ort};
+    if (context_enable) {
+      // EPContext nodes are not emitted yet; ORT rejects a compiled model
+      // without them, so leave every node to the next provider.
+      Log("ep.context_enable=1: EPContext generation is not supported, claiming no nodes");
+      return nullptr;
+    }
     size_t n = 0;
-    RETURN_IF_STATUS(g_ort->Graph_GetNumNodes(graph, &n));
+    RETURN_IF_STATUS(ort->Graph_GetNumNodes(graph, &n));
     std::vector<const OrtNode*> nodes(n);
-    if (n) RETURN_IF_STATUS(g_ort->Graph_GetNodes(graph, nodes.data(), n));
+    if (n) RETURN_IF_STATUS(ort->Graph_GetNodes(graph, nodes.data(), n));
 
     std::vector<std::unique_ptr<GraphLayer>> layers;
     std::vector<const OrtNode*> claimed;
@@ -620,15 +911,15 @@ struct AneEp : OrtEp {
     };
     for (const OrtNode* node : nodes) {
       std::string op;
-      RETURN_IF_STATUS(OpType(node, &op));
+      RETURN_IF_STATUS(g.OpType(node, &op));
       if (op != "Conv" || is_claimed(node)) continue;
       auto gl = std::make_unique<GraphLayer>();
       bool ok = false;
       std::string why;
-      RETURN_IF_STATUS(GrowLayer(node, gl.get(), &ok, &why));
+      RETURN_IF_STATUS(GrowLayer(g, node, gl.get(), &ok, &why));
       if (!ok) {
         const char* name = nullptr;
-        if (OrtStatus* st = g_ort->Node_GetName(node, &name)) g_ort->ReleaseStatus(st);
+        OrtOwned<OrtStatus> st(ort->Node_GetName(node, &name), {ort});
         Log("Conv %s left to the next EP: %s", name ? name : "?", why.c_str());
         continue;
       }
@@ -642,14 +933,14 @@ struct AneEp : OrtEp {
     std::vector<int> next(layers.size(), -1), prev(layers.size(), -1);
     for (size_t a = 0; a < layers.size(); ++a) {
       bool is_out = false;
-      RETURN_IF_STATUS(g_ort->ValueInfo_IsGraphOutput(layers[a]->pc.y, &is_out));
+      RETURN_IF_STATUS(ort->ValueInfo_IsGraphOutput(layers[a]->pc.y, &is_out));
       if (is_out) continue;
       std::vector<const OrtNode*> cons;
-      RETURN_IF_STATUS(Consumers(layers[a]->pc.y, &cons));
+      RETURN_IF_STATUS(g.Consumers(layers[a]->pc.y, &cons));
       if (cons.size() != 1) continue;
       for (size_t b = 0; b < layers.size(); ++b)
         if (layers[b]->nodes.front() == cons[0] && layers[b]->pc.type == layers[a]->pc.type &&
-            ValueName(layers[b]->pc.x) == ValueName(layers[a]->pc.y)) {
+            g.ValueName(layers[b]->pc.x) == g.ValueName(layers[a]->pc.y)) {
           next[a] = int(b);
           prev[b] = int(a);
         }
@@ -660,17 +951,20 @@ struct AneEp : OrtEp {
       if (prev[i] != -1) continue;
       std::vector<GraphLayer*> chain;
       for (int j = int(i); j != -1; j = next[j]) chain.push_back(layers[j].get());
-      self->Plan(chain, &runs);
+      Plan(chain, &runs);
     }
 
+    // Initializers stay inputs of the fused node: the session may replace
+    // them (OrtApi::AddInitializer), and Compute checks the program against
+    // the tensors it actually receives.
     OrtNodeFusionOptions fusion{};
     fusion.ort_version_supported = ORT_API_VERSION;
-    fusion.drop_constant_initializers = true;
+    fusion.drop_constant_initializers = false;
     size_t claimed_nodes = 0;
     for (const auto& run : runs) {
       std::vector<const OrtNode*> fused;
       for (auto* gl : run) fused.insert(fused.end(), gl->nodes.begin(), gl->nodes.end());
-      RETURN_IF_STATUS(g_ep->EpGraphSupportInfo_AddNodesToFuse(info, fused.data(), fused.size(), &fusion));
+      RETURN_IF_STATUS(ep_api->EpGraphSupportInfo_AddNodesToFuse(info, fused.data(), fused.size(), &fusion));
       claimed_nodes += fused.size();
       Log("fused %zu layers (%zu nodes) into one ANE program", run.size(), fused.size());
     }
@@ -685,89 +979,135 @@ struct AneEp : OrtEp {
       infos[i] = nullptr;
       if (ep_ctx) ep_ctx[i] = nullptr;
     }
-    for (size_t g = 0; g < count; ++g) {
-      size_t n = 0;
-      RETURN_IF_STATUS(g_ort->Graph_GetNumNodes(graphs[g], &n));
-      std::vector<const OrtNode*> nodes(n);
-      if (n) RETURN_IF_STATUS(g_ort->Graph_GetNodes(graphs[g], nodes.data(), n));
-
-      // The subgraph holds exactly the nodes GetCapability fused, in order:
-      // Conv [BatchNormalization] [Relu], repeated.
-      std::vector<ParsedConv> chain;
-      for (const OrtNode* node : nodes) {
-        std::string op, why;
-        RETURN_IF_STATUS(OpType(node, &op));
-        if (op == "Conv") {
-          chain.emplace_back();
-          RETURN_IF_STATUS(ParseConv(node, &chain.back(), &why));
-          if (!chain.back().x) return Fail("Compile: Conv rejected: " + why);
-        } else if (op == "BatchNormalization" && !chain.empty()) {
-          bool ok = false;
-          RETURN_IF_STATUS(FoldBatchNorm(node, &chain.back(), &ok));
-          if (!ok) return Fail("Compile: BatchNormalization not foldable");
-        } else if (op == "Relu" && !chain.empty() && !chain.back().layer.relu) {
-          std::vector<const OrtValueInfo*> outs;
-          RETURN_IF_STATUS(NodeOutputs(node, &outs));
-          chain.back().layer.relu = true;
-          chain.back().y = outs[0];
-        } else {
-          return Fail("Compile: unexpected node " + op);
-        }
+    OrtStatus* st = Guard(self->ort, [&]() -> OrtStatus* {
+      for (size_t g = 0; g < count; ++g) RETURN_IF_STATUS(self->CompileOne(graphs[g], fused[g], &infos[g]));
+      return nullptr;
+    });
+    if (st) {
+      for (size_t i = 0; i < count; ++i) {
+        delete static_cast<AneNodeComputeInfo*>(infos[i]);
+        infos[i] = nullptr;
       }
-      if (chain.empty()) return Fail("Compile: empty subgraph");
-      std::vector<ConvLayer> layers;
-      for (auto& pc : chain) {
-        Finalize(&pc);
-        layers.push_back(pc.layer);
-      }
-
-      auto k = std::make_shared<FusedKernel>();
-      const char* fname = nullptr;
-      RETURN_IF_STATUS(g_ort->Node_GetName(fused[g], &fname));
-      k->name = fname ? fname : "AppleANE_fused";
-      k->type = chain.front().type;
-
-      std::string msg;
-      if (CompileChain(self->cfg, layers, &k->pkg, &msg) != CompileStatus::kOk)
-        return Fail("Compile " + k->name + ": " + msg);
-      k->program = Program::Load(self->device, k->pkg.hwx, &msg);
-      if (!k->program) return Fail("Load " + k->name + " (" + k->pkg.dir + "): " + msg);
-      bool have_in = false, have_out = false;
-      for (uint32_t s = 0; s < k->program->surface_count(); ++s) {
-        if (k->program->is_output(s)) {
-          k->out_surface = s;
-          have_out = true;
-        } else if (!have_in) {
-          k->in_surface = s;
-          have_in = true;
-        } else {
-          return Fail(k->name + ": program has more than one input surface");
-        }
-      }
-      if (!have_in || !have_out ||
-          k->program->surface_size(k->in_surface) < k->pkg.input.plane * size_t(k->pkg.input.c) ||
-          k->program->surface_size(k->out_surface) < k->pkg.output.plane * size_t(k->pkg.output.c))
-        return Fail(k->name + ": loaded surfaces do not match the package layout");
-
-      // Locate the activation among the fused node's inputs.
-      std::vector<const OrtValueInfo*> fins;
-      RETURN_IF_STATUS(NodeInputs(fused[g], &fins));
-      const std::string xname = ValueName(chain.front().x);
-      bool found = false;
-      for (size_t i = 0; i < fins.size(); ++i)
-        if (ValueName(fins[i]) == xname) {
-          k->input_index = i;
-          found = true;
-        }
-      if (!found) return Fail(k->name + ": activation input not found on the fused node");
-
-      Log("compiled %s: %zu layers, %u tasks, in %dx%dx%d out %dx%dx%d, %s surfaces, cache %s",
-          k->name.c_str(), layers.size(), k->pkg.tasks, k->pkg.input.c, k->pkg.input.h, k->pkg.input.w,
-          k->pkg.output.c, k->pkg.output.h, k->pkg.output.w, k->program->mapped() ? "mapped" : "copied",
-          k->pkg.key.substr(0, 16).c_str());
-      self->kernels.push_back(k);
-      infos[g] = new AneNodeComputeInfo(k);
     }
+    return st;
+  }
+
+  // Registers the initializer behind vi as a kernel parameter, recording the
+  // fused-node input that carries the session's tensor at run time.
+  OrtStatus* AddParam(const GraphApi& g, FusedKernel* k, const std::vector<std::string>& fused_inputs,
+                      const OrtValueInfo* vi, int* index) {
+    const std::string name = g.ValueName(vi);
+    for (size_t i = 0; i < k->params.size(); ++i)
+      if (k->params[i].name == name) {
+        *index = int(i);
+        return nullptr;
+      }
+    KernelParam p;
+    p.name = name;
+    for (size_t i = 0; i < fused_inputs.size(); ++i)
+      if (fused_inputs[i] == name) p.input = i;
+    const OrtValue* value = nullptr;
+    RETURN_IF_STATUS(g.ConstantValue(vi, &value));
+    if (!value) return Fail(ort, k->name + ": parameter " + name + " is not a constant initializer");
+    RETURN_IF_STATUS(g.ValueDigest(value, &p.digest, &p.data));
+    p.data = nullptr;  // the graph's buffer; Compute verifies the session's
+    if (p.input == kNoInput) {
+      bool ok = false;
+      RETURN_IF_STATUS(g.ValueFloats(value, &p.fallback, &ok));
+      if (!ok) return Fail(ort, k->name + ": parameter " + name + " is not a float tensor");
+      Log("%s: parameter %s is not a fused-node input; using the graph tensor", k->name.c_str(), name.c_str());
+    }
+    k->params.push_back(std::move(p));
+    *index = int(k->params.size() - 1);
+    return nullptr;
+  }
+
+  OrtStatus* CompileOne(const OrtGraph* graph, const OrtNode* fused, OrtNodeComputeInfo** info) {
+    const GraphApi g{ort};
+    size_t n = 0;
+    RETURN_IF_STATUS(ort->Graph_GetNumNodes(graph, &n));
+    std::vector<const OrtNode*> nodes(n);
+    if (n) RETURN_IF_STATUS(ort->Graph_GetNodes(graph, nodes.data(), n));
+
+    // The subgraph holds exactly the nodes GetCapability fused, in order:
+    // Conv [BatchNormalization] [Relu], repeated.
+    std::vector<ParsedConv> chain;
+    for (const OrtNode* node : nodes) {
+      std::string op, why;
+      RETURN_IF_STATUS(g.OpType(node, &op));
+      if (op == "Conv") {
+        chain.emplace_back();
+        RETURN_IF_STATUS(ParseConv(g, node, &chain.back(), &why));
+        if (!chain.back().x) return Fail(ort, "Compile: Conv rejected: " + why);
+      } else if (op == "BatchNormalization" && !chain.empty() && !chain.back().params.has_bn &&
+                 !chain.back().layer.relu) {
+        bool ok = false;
+        RETURN_IF_STATUS(FoldBatchNorm(g, node, &chain.back(), &ok));
+        if (!ok) return Fail(ort, "Compile: BatchNormalization not foldable");
+      } else if (op == "Relu" && !chain.empty() && !chain.back().layer.relu) {
+        std::vector<const OrtValueInfo*> ins, outs;
+        RETURN_IF_STATUS(g.NodeInputs(node, &ins));
+        RETURN_IF_STATUS(g.NodeOutputs(node, &outs));
+        if (ins.size() != 1 || outs.size() != 1 || !outs[0] || g.ValueName(ins[0]) != g.ValueName(chain.back().y))
+          return Fail(ort, "Compile: Relu does not follow its Conv");
+        chain.back().layer.relu = true;
+        chain.back().y = outs[0];
+      } else {
+        return Fail(ort, "Compile: unexpected node " + op);
+      }
+    }
+    if (chain.empty()) return Fail(ort, "Compile: empty subgraph");
+    std::vector<ConvLayer> layers;
+    for (auto& pc : chain) {
+      Finalize(&pc);
+      layers.push_back(pc.layer);
+    }
+
+    auto k = std::make_shared<FusedKernel>();
+    k->ort = ort;
+    k->cfg = cfg;
+    k->device = device;
+    const char* fname = nullptr;
+    RETURN_IF_STATUS(ort->Node_GetName(fused, &fname));
+    k->name = fname ? fname : "AppleANE_fused";
+    k->type = chain.front().type;
+
+    // Locate the activation and the parameters among the fused node's inputs.
+    std::vector<const OrtValueInfo*> fins;
+    RETURN_IF_STATUS(g.NodeInputs(fused, &fins));
+    std::vector<std::string> fnames;
+    for (const OrtValueInfo* vi : fins) fnames.push_back(g.ValueName(vi));
+    const std::string xname = g.ValueName(chain.front().x);
+    bool found = false;
+    for (size_t i = 0; i < fnames.size(); ++i)
+      if (fnames[i] == xname) {
+        k->input_index = i;
+        found = true;
+      }
+    if (!found) return Fail(ort, k->name + ": activation input not found on the fused node");
+    for (const ParsedConv& pc : chain) {
+      LayerRecipe r;
+      r.geometry = pc.layer;
+      r.geometry.weight.clear();
+      r.geometry.bias.clear();
+      r.wdims = pc.wdims;
+      RETURN_IF_STATUS(AddParam(g, k.get(), fnames, pc.params.w, &r.w));
+      if (pc.params.b) RETURN_IF_STATUS(AddParam(g, k.get(), fnames, pc.params.b, &r.b));
+      if (pc.params.has_bn) {
+        for (int i = 0; i < 4; ++i) RETURN_IF_STATUS(AddParam(g, k.get(), fnames, pc.params.bn[i], &r.bn[i]));
+        r.eps = pc.params.eps;
+      }
+      k->recipe.push_back(std::move(r));
+    }
+
+    RETURN_IF_STATUS(BuildProgram(*k, layers, &k->pkg, &k->program, &k->in_surface, &k->out_surface));
+    Log("compiled %s: %zu layers, %u tasks, in %dx%dx%d out %dx%dx%d, %s surfaces, cache %s",
+        k->name.c_str(), layers.size(), k->pkg.tasks, k->pkg.input.c, k->pkg.input.h, k->pkg.input.w,
+        k->pkg.output.c, k->pkg.output.h, k->pkg.output.w, k->program->mapped() ? "mapped" : "copied",
+        k->pkg.key.substr(0, 16).c_str());
+    auto compute = std::make_unique<AneNodeComputeInfo>(k);
+    kernels.push_back(k);
+    *info = compute.release();
     return nullptr;
   }
 
@@ -778,7 +1118,7 @@ struct AneEp : OrtEp {
 
 class AneEpFactory : public OrtEpFactory {
  public:
-  AneEpFactory() : OrtEpFactory{} {
+  AneEpFactory(const OrtApi* api, const OrtEpApi* ep_api) : OrtEpFactory{}, ort_(api), ep_api_(ep_api) {
     ort_version_supported = ORT_API_VERSION;
     GetName = GetNameImpl;
     GetVendor = GetVendorImpl;
@@ -794,12 +1134,14 @@ class AneEpFactory : public OrtEpFactory {
     CreateSyncStreamForDevice = CreateSyncStreamForDeviceImpl;
   }
   ~AneEpFactory() {
-    if (hw_device_) g_ep->ReleaseHardwareDevice(hw_device_);
+    if (hw_device_) ep_api_->ReleaseHardwareDevice(hw_device_);
   }
 
   DeviceInfo device;
 
  private:
+  const OrtApi* ort_;
+  const OrtEpApi* ep_api_;
   OrtHardwareDevice* hw_device_ = nullptr;
 
   static const char* ORT_API_CALL GetNameImpl(const OrtEpFactory*) noexcept { return kEpName; }
@@ -814,63 +1156,60 @@ class AneEpFactory : public OrtEpFactory {
                                                          size_t* num) noexcept {
     auto* self = static_cast<AneEpFactory*>(self_base);
     *num = 0;
+    return Guard(self->ort_, [&] { return self->SupportedDevices(ep_devices, max, num); });
+  }
+
+  OrtStatus* SupportedDevices(OrtEpDevice** ep_devices, size_t max, size_t* num) {
+    const OrtApi* ort = ort_;
     std::string why;
-    if (!ProbeDevice(&self->device, &why)) {
+    if (!ProbeDevice(&device, &why)) {
       Log("no ANE device: %s", why.c_str());
       return nullptr;
     }
-    const std::string target = CompilerTarget(self->device.chip);
+    const std::string target = CompilerTarget(device.chip);
     if (target.empty() || max < 1) {
-      Log("ANE chip H%u has no compiler target", self->device.chip);
+      Log("ANE chip H%u is not supported", device.chip);
       return nullptr;
     }
-    if (!self->hw_device_) {
-      OrtKeyValuePairs* hw_meta = nullptr;
-      g_ort->CreateKeyValuePairs(&hw_meta);
-      g_ort->AddKeyValuePair(hw_meta, "device_path", self->device.path.c_str());
-      g_ort->AddKeyValuePair(hw_meta, "chip_family", ("H" + std::to_string(self->device.chip)).c_str());
-      g_ort->AddKeyValuePair(hw_meta, "abi_version", std::to_string(self->device.abi).c_str());
-      OrtStatus* s = g_ep->CreateHardwareDevice(OrtHardwareDeviceType_NPU, kAppleVendorId, self->device.chip,
-                                                "Apple", hw_meta, &self->hw_device_);
-      g_ort->ReleaseKeyValuePairs(hw_meta);
-      if (s) return s;
+    if (!hw_device_) {
+      OrtKeyValuePairs* raw = nullptr;
+      ort->CreateKeyValuePairs(&raw);
+      OrtOwned<OrtKeyValuePairs> hw_meta(raw, {ort});
+      ort->AddKeyValuePair(hw_meta.get(), "device_path", device.path.c_str());
+      ort->AddKeyValuePair(hw_meta.get(), "chip_family", ("H" + std::to_string(device.chip)).c_str());
+      ort->AddKeyValuePair(hw_meta.get(), "abi_version", std::to_string(device.abi).c_str());
+      RETURN_IF_STATUS(ep_api_->CreateHardwareDevice(OrtHardwareDeviceType_NPU, kAppleVendorId, device.chip,
+                                                     "Apple", hw_meta.get(), &hw_device_));
     }
-    OrtKeyValuePairs* ep_meta = nullptr;
-    g_ort->CreateKeyValuePairs(&ep_meta);
-    g_ort->AddKeyValuePair(ep_meta, "compiler_target", target.c_str());
-    g_ort->AddKeyValuePair(ep_meta, "device_path", self->device.path.c_str());
+    OrtKeyValuePairs* raw = nullptr;
+    ort->CreateKeyValuePairs(&raw);
+    OrtOwned<OrtKeyValuePairs> ep_meta(raw, {ort});
+    ort->AddKeyValuePair(ep_meta.get(), "compiler_target", target.c_str());
+    ort->AddKeyValuePair(ep_meta.get(), "device_path", device.path.c_str());
     OrtEpDevice* dev = nullptr;
-    OrtStatus* s = g_ep->CreateEpDevice(self, self->hw_device_, ep_meta, nullptr, &dev);
-    g_ort->ReleaseKeyValuePairs(ep_meta);
-    if (s) return s;
+    RETURN_IF_STATUS(ep_api_->CreateEpDevice(this, hw_device_, ep_meta.get(), nullptr, &dev));
     ep_devices[0] = dev;
     *num = 1;
-    Log("device %s H%u ABI %u (accel minor %d)", self->device.path.c_str(), self->device.chip, self->device.abi,
-        self->device.drm_minor);
+    Log("device %s H%u ABI %u (accel minor %d)", device.path.c_str(), device.chip, device.abi, device.drm_minor);
     return nullptr;
   }
 
-  static std::string SessionOption(const OrtSessionOptions* so, const char* key) {
-    for (const std::string prefix : {"ep.appleane.", "ep.AppleANE."}) {
-      const std::string full = prefix + key;
-      int has = 0;
-      OrtStatus* s = g_ort->HasSessionConfigEntry(so, full.c_str(), &has);
-      if (s) {
-        g_ort->ReleaseStatus(s);
-        continue;
-      }
-      if (!has) continue;
-      size_t size = 0;
-      s = g_ort->GetSessionConfigEntry(so, full.c_str(), nullptr, &size);
-      if (s) g_ort->ReleaseStatus(s);
-      std::string v(size, '\0');
-      s = g_ort->GetSessionConfigEntry(so, full.c_str(), v.data(), &size);
-      if (s) {
-        g_ort->ReleaseStatus(s);
-        continue;
-      }
-      while (!v.empty() && v.back() == '\0') v.pop_back();
-      return v;
+  // A session config entry, or empty.
+  std::string ConfigEntry(const OrtSessionOptions* so, const std::string& key) const {
+    int has = 0;
+    if (OrtOwned<OrtStatus> s{ort_->HasSessionConfigEntry(so, key.c_str(), &has), {ort_}}; s || !has) return {};
+    size_t size = 0;
+    OrtOwned<OrtStatus> probe(ort_->GetSessionConfigEntry(so, key.c_str(), nullptr, &size), {ort_});
+    std::string v(size, '\0');
+    if (OrtOwned<OrtStatus> s{ort_->GetSessionConfigEntry(so, key.c_str(), v.data(), &size), {ort_}}; s) return {};
+    while (!v.empty() && v.back() == '\0') v.pop_back();
+    return v;
+  }
+
+  std::string SessionOption(const OrtSessionOptions* so, const char* key) const {
+    for (const char* prefix : {"ep.appleane.", "ep.AppleANE."}) {
+      std::string v = ConfigEntry(so, std::string(prefix) + key);
+      if (!v.empty()) return v;
     }
     return {};
   }
@@ -880,18 +1219,23 @@ class AneEpFactory : public OrtEpFactory {
                                               const OrtSessionOptions* so, const OrtLogger* logger, OrtEp** ep) noexcept {
     auto* self = static_cast<AneEpFactory*>(self_base);
     *ep = nullptr;
-    if (num_devices != 1) return Fail("AppleANE drives exactly one ANE device");
-    CompilerConfig cfg;
-    cfg.compiler = FindCompiler(SessionOption(so, "compiler"));
-    if (cfg.compiler.empty())
-      return Fail("mil-hwxc not found: set session option ep.appleane.compiler, $AURORA_ANE_MILHWXC or PATH");
-    cfg.cache_dir = SessionOption(so, "cache_dir");
-    if (cfg.cache_dir.empty()) cfg.cache_dir = DefaultCacheDir();
-    if (cfg.cache_dir.empty()) return Fail("no cache directory: set ep.appleane.cache_dir");
-    cfg.target = CompilerTarget(self->device.chip);
-    Log("compiler %s target %s cache %s", cfg.compiler.c_str(), cfg.target.c_str(), cfg.cache_dir.c_str());
-    *ep = new AneEp(self, self->device, cfg, logger);
-    return nullptr;
+    return Guard(self->ort_, [&]() -> OrtStatus* {
+      const OrtApi* ort = self->ort_;
+      if (num_devices != 1) return Fail(ort, "AppleANE drives exactly one ANE device");
+      CompilerConfig cfg;
+      cfg.compiler = FindCompiler(self->SessionOption(so, "compiler"));
+      if (cfg.compiler.empty())
+        return Fail(ort, "mil-hwxc not found: set session option ep.appleane.compiler, $AURORA_ANE_MILHWXC or PATH");
+      cfg.cache_dir = self->SessionOption(so, "cache_dir");
+      if (cfg.cache_dir.empty()) cfg.cache_dir = DefaultCacheDir();
+      if (cfg.cache_dir.empty()) return Fail(ort, "no cache directory: set ep.appleane.cache_dir");
+      cfg.target = CompilerTarget(self->device.chip);
+      if (cfg.target.empty()) return Fail(ort, "AppleANE: no supported ANE device");
+      const bool context_enable = self->ConfigEntry(so, "ep.context_enable") == "1";
+      Log("compiler %s target %s cache %s", cfg.compiler.c_str(), cfg.target.c_str(), cfg.cache_dir.c_str());
+      *ep = new AneEp(ort, self->ep_api_, self, self->device, std::move(cfg), context_enable, logger);
+      return nullptr;
+    });
   }
 
   static void ORT_API_CALL ReleaseEpImpl(OrtEpFactory*, OrtEp* ep) noexcept {
@@ -930,13 +1274,15 @@ __attribute__((visibility("default"))) OrtStatus* CreateEpFactories(const char* 
                                                                     size_t* num_factories) {
   using namespace aurora_ane;
   *num_factories = 0;
-  g_ort = api_base->GetApi(ORT_API_VERSION);
-  if (!g_ort) return nullptr;  // older runtime: nothing to offer
-  g_ep = g_ort->GetEpApi();
-  if (max_factories < 1) return g_ort->CreateStatus(ORT_INVALID_ARGUMENT, "no room for the AppleANE factory");
-  factories[0] = new AneEpFactory();
-  *num_factories = 1;
-  return nullptr;
+  const OrtApi* ort = api_base->GetApi(ORT_API_VERSION);
+  if (!ort) return nullptr;  // older runtime: nothing to offer
+  const OrtEpApi* ep_api = ort->GetEpApi();
+  if (max_factories < 1) return ort->CreateStatus(ORT_INVALID_ARGUMENT, "no room for the AppleANE factory");
+  return Guard(ort, [&]() -> OrtStatus* {
+    factories[0] = new AneEpFactory(ort, ep_api);
+    *num_factories = 1;
+    return nullptr;
+  });
 }
 
 __attribute__((visibility("default"))) OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {

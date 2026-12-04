@@ -22,8 +22,9 @@ ONNX Runtime 1.32 (in `third_party/onnxruntime`) and loaded at run time with
 
 Each candidate chain is compiled once by `mil-hwxc` while ONNX Runtime asks
 for capabilities. Layers the compiler refuses stay with the next execution
-provider (normally CPU), and so do all other nodes. A refusal is cached as
-well, so later sessions do not ask again.
+provider (normally CPU), and so do all other nodes. The compiler's own
+refusal (exit code 65) is cached as well, so later sessions do not ask again;
+a crash, a signal or an I/O failure is not cached and is retried next time.
 
 ## Build
 
@@ -72,6 +73,13 @@ reports it as an NPU.
 
 ## Limits
 
+- H17 only. H16 firmware accepts one program load per boot, and every fused
+  node and session needs its own load, so the EP offers no H16 device.
+- Weights stay inputs of the fused node. When a session replaces one with
+  `AddInitializer`, the first run sees the different tensor and rebuilds the
+  program from it.
+- EPContext generation (`ep.context_enable=1`) is not supported: such a
+  session leaves every node to the next execution provider.
 - fp16 on the engine: expect a relative L2 error near 1e-3 against fp32.
 - One accel node, one loaded program per open file; each fused node keeps its
   own file.
