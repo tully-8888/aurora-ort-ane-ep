@@ -4,18 +4,25 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
+struct evp_md_ctx_st;
+
 namespace aurora_ane {
 
-// One convolution with its folded epilogue, weights already in fp16 bits.
-struct ConvLayer {
+// The shape of one convolution and its epilogue, without parameters.
+struct ConvGeometry {
   int cin = 0, cout = 0, kernel = 0, stride = 1, groups = 1;
   int in_h = 0, in_w = 0, out_h = 0, out_w = 0;
+  bool relu = false;
+};
+
+// One convolution with its folded epilogue, weights already in fp16 bits.
+struct ConvLayer : ConvGeometry {
   std::vector<uint16_t> weight;  // [cout][cin/groups][k][k]
   std::vector<uint16_t> bias;    // [cout] or empty
-  bool relu = false;
 };
 
 // One fp16 surface: element (c, h, w) lives at c * plane + h * row + 2 * w.
@@ -60,19 +67,20 @@ CompileStatus CompileChain(const CompilerConfig& cfg, const std::vector<ConvLaye
 uint16_t FloatToHalf(float f);
 float HalfToFloat(uint16_t h);
 
-// Incremental SHA-256, hex digest.
+// Incremental SHA-256. Every OpenSSL failure throws std::runtime_error, so
+// Hex() returns exactly 64 hex digits or does not return.
 class Sha256 {
  public:
   Sha256();
-  ~Sha256();
-  Sha256(const Sha256&) = delete;
-  Sha256& operator=(const Sha256&) = delete;
   void Update(const void* p, size_t n);
   void Update(const std::string& s);  // length-prefixed
   std::string Hex();
 
  private:
-  void* ctx_;
+  struct CtxFree {
+    void operator()(evp_md_ctx_st* c) const;
+  };
+  std::unique_ptr<evp_md_ctx_st, CtxFree> ctx_;
 };
 
 }  // namespace aurora_ane

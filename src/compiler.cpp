@@ -2,8 +2,8 @@
 #include "compiler.h"
 
 #include <cerrno>
+#include <charconv>
 #include <climits>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +14,8 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
+#include <utility>
 #include <openssl/evp.h>
 #include <spawn.h>
 #include <sys/file.h>
@@ -21,6 +23,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "ane_device.h"
 #include "json.h"
 
 extern char** environ;
@@ -29,11 +32,15 @@ namespace fs = std::filesystem;
 
 namespace aurora_ane {
 
+void Sha256::CtxFree::operator()(evp_md_ctx_st* c) const { EVP_MD_CTX_free(c); }
+
 Sha256::Sha256() : ctx_(EVP_MD_CTX_new()) {
-  if (!ctx_ || EVP_DigestInit_ex(static_cast<EVP_MD_CTX*>(ctx_), EVP_sha256(), nullptr) != 1) throw std::bad_alloc();
+  if (!ctx_) throw std::bad_alloc();
+  if (EVP_DigestInit_ex(ctx_.get(), EVP_sha256(), nullptr) != 1) throw std::runtime_error("SHA-256 init failed");
 }
-Sha256::~Sha256() { EVP_MD_CTX_free(static_cast<EVP_MD_CTX*>(ctx_)); }
-void Sha256::Update(const void* p, size_t n) { EVP_DigestUpdate(static_cast<EVP_MD_CTX*>(ctx_), p, n); }
+void Sha256::Update(const void* p, size_t n) {
+  if (EVP_DigestUpdate(ctx_.get(), p, n) != 1) throw std::runtime_error("SHA-256 update failed");
+}
 void Sha256::Update(const std::string& s) {
   uint64_t n = s.size();
   Update(&n, sizeof(n));
@@ -42,7 +49,7 @@ void Sha256::Update(const std::string& s) {
 std::string Sha256::Hex() {
   unsigned char md[EVP_MAX_MD_SIZE];
   unsigned int n = 0;
-  EVP_DigestFinal_ex(static_cast<EVP_MD_CTX*>(ctx_), md, &n);
+  if (EVP_DigestFinal_ex(ctx_.get(), md, &n) != 1 || n != 32) throw std::runtime_error("SHA-256 final failed");
   static const char* digits = "0123456789abcdef";
   std::string out;
   for (unsigned i = 0; i < n; ++i) {
@@ -68,11 +75,14 @@ bool SurfaceExtent(const SurfaceLayout& l, size_t* end) {
 namespace {
 
 constexpr const char* kCacheSchema = "aurora-ane-ep.package.v1";
-// mil-hwxc exits 65 when it rejects the program itself; every other nonzero
-// exit (usage, unreadable input, package write errors) or a signal says
-// nothing permanent about the program and is not cached.
+// mil-hwxc exits 65 when it rejects the program; every other nonzero exit
+// (usage, unreadable input, package write errors) or a signal says nothing
+// permanent about the program and is not cached. Exit 65 is cached only for
+// target-rule diagnostics (DeterministicRefusal), under a status marker that
+// earlier, unqualified refusals lack, so those are rebuilt.
 constexpr int kCompilerRefused = 65;
-// Largest integer a JSON number (a double) holds exactly.
+constexpr const char* kRefusedStatus = "refused 65 deterministic\n";
+// Upper bound for manifest sizes and strides (2^53, as JSON readers expect).
 constexpr uint64_t kJsonIntMax = uint64_t(1) << 53;
 
 bool ReadFile(const std::string& path, std::string* out) {
@@ -102,20 +112,49 @@ bool WriteFile(const std::string& path, const void* data, size_t n) {
   return close(fd) == 0;
 }
 
-// The compiler binary's own SHA-256, so a rebuilt compiler never reuses a
-// package that an older build produced. The digest is memoized per path and
-// file identity (device, inode, size, modification and change times) and is
-// computed from the opened file, so the stamp and the bytes belong together.
-std::string CompilerIdentity(const std::string& path) {
+class Fd {
+ public:
+  explicit Fd(int fd = -1) noexcept : fd_(fd) {}
+  ~Fd() {
+    if (fd_ >= 0) close(fd_);
+  }
+  Fd(Fd&& o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
+  Fd& operator=(Fd&& o) noexcept {
+    if (this != &o) {
+      if (fd_ >= 0) close(fd_);
+      fd_ = std::exchange(o.fd_, -1);
+    }
+    return *this;
+  }
+  int get() const { return fd_; }
+
+ private:
+  int fd_;
+};
+
+// The opened compiler executable and the SHA-256 of its bytes. The package
+// is compiled by executing this descriptor, so the binary that runs is the
+// one the cache key names, even if the path is replaced meanwhile.
+struct CompilerFile {
+  Fd fd;
+  std::string sha;
+};
+
+// The compiler's digest is memoized per path and file identity (device,
+// inode, size, modification and change times) and is computed from the
+// opened file, so the stamp and the bytes belong together.
+bool OpenCompiler(const std::string& path, CompilerFile* out) {
   static std::mutex mu;
   static std::map<std::string, std::pair<std::string, std::string>> memo;  // path -> (stamp, sha)
-  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return {};
-  struct stat st{};
-  if (fstat(fd, &st) != 0) {
-    close(fd);
-    return {};
+  Fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  if (fd.get() < 0) return false;
+  if (fd.get() < 3) {  // the child's file actions replace descriptors 0..2
+    Fd high(fcntl(fd.get(), F_DUPFD_CLOEXEC, 3));
+    if (high.get() < 0) return false;
+    fd = std::move(high);
   }
+  struct stat st{};
+  if (fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
   const std::string stamp = std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" +
                             std::to_string(st.st_size) + ":" + std::to_string(st.st_mtim.tv_sec) + "." +
                             std::to_string(st.st_mtim.tv_nsec) + ":" + std::to_string(st.st_ctim.tv_sec) + "." +
@@ -123,26 +162,45 @@ std::string CompilerIdentity(const std::string& path) {
   std::lock_guard<std::mutex> lock(mu);
   auto it = memo.find(path);
   if (it != memo.end() && it->second.first == stamp) {
-    close(fd);
-    return it->second.second;
+    out->sha = it->second.second;
+    out->fd = std::move(fd);
+    return true;
   }
   Sha256 h;
   char buf[1 << 16];
-  for (;;) {
-    const ssize_t r = read(fd, buf, sizeof(buf));
+  for (off_t at = 0;;) {
+    const ssize_t r = pread(fd.get(), buf, sizeof(buf), at);
     if (r < 0 && errno == EINTR) continue;
-    if (r < 0) {
-      close(fd);
-      return {};
-    }
+    if (r < 0) return false;
     if (r == 0) break;
     h.Update(buf, size_t(r));
+    at += r;
   }
-  close(fd);
   std::string sha = h.Hex();
   memo[path] = {stamp, sha};
-  return sha;
+  out->sha = std::move(sha);
+  out->fd = std::move(fd);
+  return true;
 }
+
+// The temporary build directory, removed on every exit until it is
+// published under its final name.
+class TempDir {
+ public:
+  explicit TempDir(std::string path) noexcept : path_(std::move(path)) {}
+  ~TempDir() {
+    if (path_.empty()) return;
+    std::error_code ec;
+    fs::remove_all(path_, ec);
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+  const std::string& path() const { return path_; }
+  void Disarm() { path_.clear(); }
+
+ private:
+  std::string path_;
+};
 
 // An exclusive lock on one cache key, held across lookup, compile and
 // publish so concurrent sessions (threads or processes) never race on it.
@@ -248,8 +306,12 @@ struct ExitStatus {
   int signal = 0;   // terminating signal otherwise
 };
 
-bool RunCompiler(const std::string& compiler, const std::vector<std::string>& args, const std::string& log,
-                 const std::string& tmpdir, ExitStatus* status, std::string* err) {
+// Runs the opened compiler file (through its /proc/self/fd link, which the
+// child resolves in its own copy of the descriptor table before exec closes
+// it), with argv[0] set to the configured path.
+bool RunCompiler(const CompilerFile& exe, const std::string& compiler, const std::vector<std::string>& args,
+                 const std::string& log, const std::string& tmpdir, ExitStatus* status, std::string* err) {
+  const std::string exe_path = "/proc/self/fd/" + std::to_string(exe.fd.get());
   std::vector<char*> argv;
   argv.push_back(const_cast<char*>(compiler.c_str()));
   for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
@@ -269,7 +331,7 @@ bool RunCompiler(const std::string& compiler, const std::vector<std::string>& ar
   posix_spawn_file_actions_addopen(&fa, 1, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   posix_spawn_file_actions_adddup2(&fa, 1, 2);
   pid_t pid;
-  int rc = posix_spawn(&pid, compiler.c_str(), &fa, nullptr, argv.data(), envp.data());
+  int rc = posix_spawn(&pid, exe_path.c_str(), &fa, nullptr, argv.data(), envp.data());
   posix_spawn_file_actions_destroy(&fa);
   if (rc != 0) {
     *err = "spawn " + compiler + ": " + std::strerror(rc);
@@ -288,13 +350,59 @@ bool RunCompiler(const std::string& compiler, const std::vector<std::string>& ar
   return true;
 }
 
-// A JSON number that is an integer in [lo, hi].
+// A JSON number written as a plain decimal integer in [lo, hi], converted
+// from its source token, so no fraction, exponent or rounding gets through.
 bool JsonInt(const Json& v, uint64_t lo, uint64_t hi, uint64_t* out) {
-  if (v.kind != Json::Number || !std::isfinite(v.num) || v.num != std::floor(v.num) || v.num < double(lo) ||
-      v.num > double(hi))
-    return false;
-  *out = uint64_t(v.num);
-  return *out >= lo && *out <= hi;
+  if (v.kind != Json::Number || v.str.empty()) return false;
+  const char* end = v.str.data() + v.str.size();
+  uint64_t x = 0;
+  const auto r = std::from_chars(v.str.data(), end, x);
+  if (r.ec != std::errc() || r.ptr != end || x < lo || x > hi) return false;
+  *out = x;
+  return true;
+}
+
+// The one HWX surface of a direction matches the manifest layout: same
+// dimensions and strides in its tensor descriptor, fp16 elements, and an
+// allocation inside its segment.
+bool DescriptorMatches(const HwxSections& sec, uint32_t direction, const SurfaceLayout& l) {
+  const HwxSurfaceInfo* found = nullptr;
+  for (const auto& s : sec.surfaces)
+    if (s.direction == direction) {
+      if (found) return false;
+      found = &s;
+    }
+  return found && found->n == 1 && found->c == uint32_t(l.c) && found->h == uint32_t(l.h) &&
+         found->w == uint32_t(l.w) && found->element == 2 && found->plane == l.plane && found->row == l.row &&
+         l.allocation <= found->allocation;
+}
+
+// mil-hwxc prints each diagnostic as "line:col: severity [code]: message".
+// A refusal is permanent only when it reports at least one error and every
+// error names a target rule (shape or schedule envelope, unsupported
+// operation). Model loading errors (ane.model.*, such as an unreadable weight
+// blob) and any other error line are not.
+bool DeterministicRefusal(const std::string& log) {
+  static const char* const kTargetRules[] = {"h13.", "h14.", "h16g.", "h17.", "h18.", "parity."};
+  std::istringstream ss(log);
+  std::string line;
+  int errors = 0;
+  while (std::getline(ss, line)) {
+    const size_t at = line.find(": error [");
+    if (at == std::string::npos) {
+      if (line.find("error") != std::string::npos) return false;
+      continue;
+    }
+    const size_t begin = at + 9, end = line.find("]: ", begin);
+    if (end == std::string::npos) return false;
+    const std::string code = line.substr(begin, end - begin);
+    bool known = false;
+    for (const char* rule : kTargetRules)
+      if (code.rfind(rule, 0) == 0) known = true;
+    if (!known) return false;
+    ++errors;
+  }
+  return errors > 0;
 }
 
 bool ReadLayout(const Json* t, SurfaceLayout* out) {
@@ -359,13 +467,35 @@ bool LoadPackage(const std::string& dir, Package* out, std::string* err) {
     }
     out->tasks = uint32_t(tasks);
   }
+  const Json* bytes = p.get("bytes");
+  uint64_t hwx_bytes = 0;
+  if (!bytes || !JsonInt(*bytes, 1, kJsonIntMax, &hwx_bytes)) {
+    *err = "program has no HWX size";
+    return false;
+  }
   std::string hwx;
-  if (file->kind != Json::String || file->str.find('/') != std::string::npos ||
+  if (file->kind != Json::String || file->str.empty() || file->str.find('/') != std::string::npos ||
       !ReadFile(dir + "/out/" + file->str, &hwx)) {
     *err = "package HWX missing";
     return false;
   }
+  if (hwx.size() != hwx_bytes) {
+    *err = "package HWX is " + std::to_string(hwx.size()) + " bytes, the manifest says " + std::to_string(hwx_bytes);
+    return false;
+  }
   out->hwx.assign(hwx.begin(), hwx.end());
+  // The HWX must parse into load sections, and its tensor descriptors must
+  // describe the surfaces the manifest gives for packing and unpacking.
+  HwxSections sec;
+  std::string why;
+  if (!BuildSections(out->hwx, &sec, &why)) {
+    *err = "package HWX: " + why;
+    return false;
+  }
+  if (sec.surfaces.size() != 2 || !DescriptorMatches(sec, 1, out->input) || !DescriptorMatches(sec, 2, out->output)) {
+    *err = "manifest surface layout differs from the HWX tensor descriptors";
+    return false;
+  }
   out->dir = dir;
   return true;
 }
@@ -391,7 +521,7 @@ Entry ReadEntry(const std::string& dir, const std::vector<ConvLayer>& layers, Pa
     std::string err;
     return LoadPackage(dir, out, &err) && MatchesChain(*out, layers) ? Entry::kOk : Entry::kInvalid;
   }
-  const std::string refused = "refused " + std::to_string(kCompilerRefused) + "\n";
+  const std::string refused = kRefusedStatus;
   if (status.rfind(refused, 0) == 0) {
     *message = status.substr(refused.size());
     while (!message->empty() && (message->back() == '\n' || message->back() == ' ')) message->pop_back();
@@ -444,19 +574,24 @@ CompileStatus CompileChain(const CompilerConfig& cfg, const std::vector<ConvLaye
   const std::string schedule = layers.size() == 1 ? "per-op" : "linked";
   Blob blob;
   const std::string mil = EmitMil(layers, &blob);
-  const std::string compiler_id = CompilerIdentity(cfg.compiler);
-  if (compiler_id.empty()) {
+  CompilerFile exe;
+  if (!OpenCompiler(cfg.compiler, &exe)) {
     *message = "cannot read compiler " + cfg.compiler;
     return CompileStatus::kError;
   }
   Sha256 h;
   h.Update(std::string(kCacheSchema));
-  h.Update(compiler_id);
+  h.Update(exe.sha);
   h.Update(cfg.target);
   h.Update(schedule);
   h.Update(mil);
   h.Update(blob.bytes.data(), blob.bytes.size());
   const std::string key = h.Hex();
+  // Never let a short or empty key name a path inside (or as) the cache root.
+  if (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos) {
+    *message = "cache key is not a SHA-256 digest";
+    return CompileStatus::kError;
+  }
   const std::string dir = cfg.cache_dir + "/" + key;
 
   std::error_code ec;
@@ -493,10 +628,9 @@ CompileStatus CompileChain(const CompilerConfig& cfg, const std::vector<ConvLaye
     *message = "cannot create a build directory in " + cfg.cache_dir + ": " + std::strerror(errno);
     return CompileStatus::kError;
   }
-  const std::string tmp = tmpl;
+  TempDir build(std::move(tmpl));
+  const std::string& tmp = build.path();
   auto fail = [&](const std::string& why) {
-    std::error_code rm;
-    fs::remove_all(tmp, rm);
     *message = why;
     return CompileStatus::kError;
   };
@@ -507,7 +641,7 @@ CompileStatus CompileChain(const CompilerConfig& cfg, const std::vector<ConvLaye
     return fail("cannot write " + tmp);
   ExitStatus st;
   std::string err;
-  if (!RunCompiler(cfg.compiler,
+  if (!RunCompiler(exe, cfg.compiler,
                    {"--mil", tmp + "/src/model.mil", "--model-root", tmp + "/src", "--output", tmp + "/out",
                     "--target", cfg.target, "--format", "hwx", "--schedule", schedule},
                    tmp + "/compile.log", tmp + "/tmp", &st, &err))
@@ -518,17 +652,19 @@ CompileStatus CompileChain(const CompilerConfig& cfg, const std::vector<ConvLaye
   while (!log.empty() && (log.back() == '\n' || log.back() == ' ')) log.pop_back();
   if (!st.exited)
     return fail("mil-hwxc killed by signal " + std::to_string(st.signal) + (log.empty() ? "" : ": " + log));
+  if (st.code == kCompilerRefused && !DeterministicRefusal(log))
+    return fail("mil-hwxc refused the program for a reason that may not be permanent: " + log);
   if (st.code != 0 && st.code != kCompilerRefused)
     return fail("mil-hwxc exited " + std::to_string(st.code) + (log.empty() ? "" : ": " + log));
   if (st.code == 0) {
     if (!LoadPackage(tmp, out, &err)) return fail("mil-hwxc package: " + err);
     if (!MatchesChain(*out, layers)) return fail("mil-hwxc package surfaces do not match the chain shapes");
   }
-  const std::string verdict =
-      st.code == 0 ? std::string("ok\n") : "refused " + std::to_string(kCompilerRefused) + "\n" + log + "\n";
+  const std::string verdict = st.code == 0 ? std::string("ok\n") : kRefusedStatus + log + "\n";
   if (!WriteFile(tmp + "/status", verdict.data(), verdict.size())) return fail("cannot write " + tmp + "/status");
   if (std::rename(tmp.c_str(), dir.c_str()) != 0)
     return fail("cannot publish " + dir + ": " + std::strerror(errno));
+  build.Disarm();
   if (st.code != 0) {
     *message = log;
     return CompileStatus::kRefused;

@@ -26,9 +26,20 @@ bool ProbeDevice(DeviceInfo* out, std::string* why);
 // empty otherwise.
 std::string CompilerTarget(uint32_t chip);
 
-// The four host-built H16_LOAD sections derived from one H16G/H17 HWX.
+// One __FVMLIB surface of an HWX and the tensor descriptor that names it.
+struct HwxSurfaceInfo {
+  uint32_t direction = 0;         // 1 input, 2 output
+  uint32_t n = 0, c = 0, h = 0, w = 0;
+  uint64_t batch = 0, plane = 0, row = 0;  // strides in bytes
+  uint64_t element = 0;           // bytes per element
+  uint64_t allocation = 0;        // segment size
+};
+
+// The four host-built H16_LOAD sections derived from one H16G/H17 HWX, and
+// its surfaces in segment order.
 struct HwxSections {
   std::vector<uint8_t> generic, operation, procedure, text_properties;
+  std::vector<HwxSurfaceInfo> surfaces;
   uint32_t tasks = 0;
 };
 bool BuildSections(const std::vector<uint8_t>& hwx, HwxSections* out, std::string* err);

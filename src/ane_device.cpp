@@ -110,15 +110,16 @@ std::string CompilerTarget(uint32_t chip) {
 }
 
 bool ProbeDevice(DeviceInfo* out, std::string* why) {
-  DIR* dir = opendir("/dev/accel");
-  if (!dir) {
-    *why = "no /dev/accel directory";
-    return false;
-  }
   std::vector<std::string> nodes;
-  while (dirent* e = readdir(dir))
-    if (std::strncmp(e->d_name, "accel", 5) == 0) nodes.push_back(std::string("/dev/accel/") + e->d_name);
-  closedir(dir);
+  {
+    const std::unique_ptr<DIR, int (*)(DIR*)> dir(opendir("/dev/accel"), closedir);
+    if (!dir) {
+      *why = "no /dev/accel directory";
+      return false;
+    }
+    while (dirent* e = readdir(dir.get()))
+      if (std::strncmp(e->d_name, "accel", 5) == 0) nodes.push_back(std::string("/dev/accel/") + e->d_name);
+  }
   std::sort(nodes.begin(), nodes.end());
   std::string reasons;
   for (const auto& path : nodes) {
@@ -164,7 +165,7 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
   uint64_t text_size = 0, text_off = 0, kernel_vm = 0, scratch_vm = 0, scratch_size = 0;
   size_t descriptor = 0, descriptor_size = 0;
   struct TensorInfo {
-    uint32_t direction;
+    HwxSurfaceInfo d;
     uint64_t span;
   };
   std::vector<std::pair<std::string, TensorInfo>> tensors;
@@ -188,6 +189,11 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
       }
       const std::string segment = cstr(hwx + pos + 8, 16);
       const uint64_t vmsize = rd64(hwx, pos + 32);
+      const uint64_t fileoff = rd64(hwx, pos + 40), filesize = rd64(hwx, pos + 48);
+      if (fileoff > len || filesize > len - fileoff) {
+        *err = "segment " + segment + " extends past the end of the HWX";
+        return false;
+      }
       const uint32_t prot = rd32(hwx, pos + 60);
       const uint32_t nsect = rd32(hwx, pos + 64);
       if (pos + 72 + 80ull * nsect > pos + size) {
@@ -232,8 +238,20 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
     } else if (cmd == 4 && size >= 0x80 && rd32(hwx, pos + 8) == 3) {
       const uint32_t name_off = rd32(hwx, pos + 0x7c);
       uint64_t span = 0;
-      if (name_off < size && !__builtin_mul_overflow(uint64_t(rd32(hwx, pos + 0x28)), rd64(hwx, pos + 0x50), &span)) {
-        tensors.push_back({cstr(hwx + pos + name_off, size - name_off), {rd32(hwx, pos + 0x14), span}});
+      // n, c, h, w at 0x28..0x34; batch, plane and row strides at 0x50,
+      // 0x58, 0x60; element bytes at 0x68.
+      HwxSurfaceInfo d;
+      d.direction = rd32(hwx, pos + 0x14);
+      d.n = rd32(hwx, pos + 0x28);
+      d.c = rd32(hwx, pos + 0x2c);
+      d.h = rd32(hwx, pos + 0x30);
+      d.w = rd32(hwx, pos + 0x34);
+      d.batch = rd64(hwx, pos + 0x50);
+      d.plane = rd64(hwx, pos + 0x58);
+      d.row = rd64(hwx, pos + 0x60);
+      d.element = rd64(hwx, pos + 0x68);
+      if (name_off < size && !__builtin_mul_overflow(uint64_t(d.n), d.batch, &span)) {
+        tensors.push_back({cstr(hwx + pos + name_off, size - name_off), {d, span}});
       }
     } else if (cmd == 0x40 && size > 24) {
       const uint64_t vm = rd64(hwx, pos + 16);
@@ -248,15 +266,19 @@ bool BuildSections(const std::vector<uint8_t>& hwx_vec, HwxSections* out, std::s
     return false;
   }
   int outputs = 0;
+  out->surfaces.clear();
   for (const auto& s : surfaces) {
     const TensorInfo* t = nullptr;
     for (const auto& kv : tensors)
       if (kv.first == s.name) t = &kv.second;
-    if (!t || t->direction != s.direction || !t->span || t->span > s.allocation) {
+    if (!t || t->d.direction != s.direction || !t->span || t->span > s.allocation) {
       *err = "surface " + s.name + " has no matching tensor";
       return false;
     }
     outputs += s.direction == 2;
+    HwxSurfaceInfo info = t->d;
+    info.allocation = s.allocation;
+    out->surfaces.push_back(info);
   }
   if (outputs != 1) {
     *err = "an H16 program has exactly one output";
@@ -447,6 +469,9 @@ std::unique_ptr<Program> Program::Load(const DeviceInfo& dev, const std::vector<
   }
   prog->mapped_ = dev.drm_minor >= 1;
   const long page = sysconf(_SC_PAGESIZE);
+  // Reserved up front: push_back below never reallocates, so it cannot throw
+  // between a successful mmap and the Surface that owns it.
+  prog->surfaces_.reserve(load.surface_count);
   for (uint32_t i = 0; i < load.surface_count; ++i) {
     Surface s;
     s.size = load.surface_size[i];

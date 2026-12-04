@@ -153,6 +153,7 @@ struct Parser {
     }
     v->kind = Json::Number;
     v->num = d;
+    v->str.assign(s, start, p - start);
     return true;
   }
 };

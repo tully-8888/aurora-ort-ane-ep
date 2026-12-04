@@ -13,7 +13,7 @@ struct Json {
   enum Kind { Null, Bool, Number, String, Array, Object } kind = Null;
   bool b = false;
   double num = 0;
-  std::string str;
+  std::string str;  // the string, or a number's exact source token
   std::vector<Json> arr;
   std::map<std::string, Json> obj;
 

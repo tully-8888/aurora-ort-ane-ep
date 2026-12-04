@@ -338,13 +338,26 @@ bool ConvParamsValid(const ParsedConv& pc, const std::vector<int64_t>& wdims, co
   return true;
 }
 
-// Folds y = scale * (x - mean) / sqrt(var + eps) + shift into the conv. The
-// conv is changed only when every denominator is positive and every folded
-// coefficient fits fp16; otherwise the BatchNormalization stays unfused.
-bool ApplyBatchNorm(ParsedConv* pc, const FloatTensor p[4], float eps) {
-  const int cout = pc->layer.cout;
+// A finite value that fits fp16 and, unless it is zero, stays nonzero there.
+bool FitsHalf(double v) {
+  if (!std::isfinite(v) || std::fabs(v) > kHalfMax) return false;
+  return v == 0 || (FloatToHalf(float(v)) & 0x7fff) != 0;
+}
+
+// The four BatchNormalization parameters are [C] vectors for C channels.
+bool BnParamsValid(const FloatTensor p[4], int cout) {
   for (int i = 0; i < 4; ++i)
     if (p[i].dims.size() != 1 || p[i].dims[0] != cout || p[i].data.size() != size_t(cout)) return false;
+  return true;
+}
+
+// Folds y = scale * (x - mean) / sqrt(var + eps) + shift into the conv. The
+// conv is changed only when every denominator is positive and every folded
+// coefficient fits fp16 without a nonzero one rounding to zero (which would
+// erase its contribution); otherwise the BatchNormalization stays unfused.
+bool ApplyBatchNorm(ParsedConv* pc, const FloatTensor p[4], float eps) {
+  const int cout = pc->layer.cout;
+  if (!BnParamsValid(p, cout)) return false;
   const size_t per = pc->w.size() / size_t(cout);
   std::vector<float> w(pc->w.size()), b(static_cast<size_t>(cout));
   for (int o = 0; o < cout; ++o) {
@@ -354,12 +367,12 @@ bool ApplyBatchNorm(ParsedConv* pc, const FloatTensor p[4], float eps) {
     if (!std::isfinite(scale)) return false;
     for (size_t i = 0; i < per; ++i) {
       const double v = double(pc->w[o * per + i]) * scale;
-      if (!std::isfinite(v) || std::fabs(v) > kHalfMax) return false;
+      if (!FitsHalf(v)) return false;
       w[o * per + i] = float(v);
     }
     const double bias0 = pc->b.empty() ? 0.0 : double(pc->b[o]);
     const double v = (bias0 - double(p[2].data[o])) * scale + double(p[1].data[o]);
-    if (!std::isfinite(v) || std::fabs(v) > kHalfMax) return false;
+    if (!FitsHalf(v)) return false;
     b[o] = float(v);
   }
   pc->w.swap(w);
@@ -586,9 +599,18 @@ struct KernelParam {
 
 // How to rebuild one layer: its geometry and indices into the parameters.
 struct LayerRecipe {
-  ConvLayer geometry;  // no weights
+  ConvGeometry geometry;
   std::vector<int64_t> wdims;
   int w = -1, b = -1, bn[4] = {-1, -1, -1, -1};
+  float eps = 1e-5f;
+};
+
+// One layer with the session's parameters in float32, unfused, for the CPU
+// path a kernel takes when those parameters cannot run on the engine.
+struct CpuLayer {
+  ConvGeometry g;
+  std::vector<float> w, b;    // b empty: no bias
+  std::vector<float> bn[4];   // scale, B, mean, var; empty: no BatchNormalization
   float eps = 1e-5f;
 };
 
@@ -601,39 +623,89 @@ struct FusedKernel {
   std::vector<KernelParam> params;
   bool params_verified = false;
   Package pkg;
-  std::unique_ptr<Program> program;
+  std::unique_ptr<Program> program;  // loaded on the first engine run
   uint32_t in_surface = 0, out_surface = 0;
+  bool cpu = false;                  // the session's parameters run on the CPU
+  std::vector<CpuLayer> cpu_layers;
   ONNXTensorElementDataType type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
   size_t input_index = 0;
   std::mutex mu;
   std::atomic<uint64_t> runs{0};
 };
 
-// Compiles and loads a layer chain for kernel k into the out-parameters.
-OrtStatus* BuildProgram(const FusedKernel& k, const std::vector<ConvLayer>& layers, Package* pkg,
-                        std::unique_ptr<Program>* program, uint32_t* in_surface, uint32_t* out_surface) {
-  const OrtApi* ort = k.ort;
+// Loads k's package on the device, replacing any program k holds; the old
+// one is unloaded first so a kernel never needs two program records.
+OrtStatus* LoadProgram(FusedKernel* k) {
+  k->program.reset();
   std::string msg;
-  if (CompileChain(k.cfg, layers, pkg, &msg) != CompileStatus::kOk) return Fail(ort, "Compile " + k.name + ": " + msg);
-  *program = Program::Load(k.device, pkg->hwx, &msg);
-  if (!*program) return Fail(ort, "Load " + k.name + " (" + pkg->dir + "): " + msg);
+  std::unique_ptr<Program> program = Program::Load(k->device, k->pkg.hwx, &msg);
+  if (!program) return Fail(k->ort, "Load " + k->name + " (" + k->pkg.dir + "): " + msg);
   bool have_in = false, have_out = false;
-  for (uint32_t s = 0; s < (*program)->surface_count(); ++s) {
-    if ((*program)->is_output(s)) {
-      *out_surface = s;
+  uint32_t in_surface = 0, out_surface = 0;
+  for (uint32_t s = 0; s < program->surface_count(); ++s) {
+    if (program->is_output(s)) {
+      out_surface = s;
       have_out = true;
     } else if (!have_in) {
-      *in_surface = s;
+      in_surface = s;
       have_in = true;
     } else {
-      return Fail(ort, k.name + ": program has more than one input surface");
+      return Fail(k->ort, k->name + ": program has more than one input surface");
     }
   }
   size_t in_end = 0, out_end = 0;
-  if (!have_in || !have_out || !SurfaceExtent(pkg->input, &in_end) || !SurfaceExtent(pkg->output, &out_end) ||
-      (*program)->surface_size(*in_surface) < in_end || (*program)->surface_size(*out_surface) < out_end)
-    return Fail(ort, k.name + ": loaded surfaces do not match the package layout");
+  if (!have_in || !have_out || !SurfaceExtent(k->pkg.input, &in_end) || !SurfaceExtent(k->pkg.output, &out_end) ||
+      program->surface_size(in_surface) < in_end || program->surface_size(out_surface) < out_end)
+    return Fail(k->ort, k->name + ": loaded surfaces do not match the package layout");
+  k->program = std::move(program);
+  k->in_surface = in_surface;
+  k->out_surface = out_surface;
+  Log("%s: loaded, %s surfaces, cache %s", k->name.c_str(), k->program->mapped() ? "mapped" : "copied",
+      k->pkg.key.substr(0, 16).c_str());
   return nullptr;
+}
+
+// One unfused Conv [+BatchNormalization] [+Relu] in float32, NCHW, batch 1,
+// padded SAME_UPPER like the engine layer it replaces.
+void ConvOnCpu(const CpuLayer& L, const std::vector<float>& x, std::vector<float>* y) {
+  const ConvGeometry& g = L.g;
+  const int k = g.kernel, s = g.stride, cig = g.cin / g.groups, cog = g.cout / g.groups;
+  const int top = std::max((g.out_h - 1) * s + k - g.in_h, 0) / 2;
+  const int left = std::max((g.out_w - 1) * s + k - g.in_w, 0) / 2;
+  const size_t in_plane = size_t(g.in_h) * g.in_w, out_plane = size_t(g.out_h) * g.out_w;
+  y->assign(size_t(g.cout) * out_plane, 0.0f);
+  for (int o = 0; o < g.cout; ++o) {
+    float* yo = y->data() + size_t(o) * out_plane;
+    const int first_in = (o / cog) * cig;
+    for (int ci = 0; ci < cig; ++ci) {
+      const float* xc = x.data() + size_t(first_in + ci) * in_plane;
+      const float* wk = L.w.data() + (size_t(o) * cig + ci) * size_t(k) * k;
+      for (int kh = 0; kh < k; ++kh)
+        for (int kw = 0; kw < k; ++kw) {
+          const float wv = wk[kh * k + kw];
+          for (int oh = 0; oh < g.out_h; ++oh) {
+            const int ih = oh * s + kh - top;
+            if (ih < 0 || ih >= g.in_h) continue;
+            const float* xr = xc + size_t(ih) * g.in_w;
+            float* yr = yo + size_t(oh) * g.out_w;
+            for (int ow = 0; ow < g.out_w; ++ow) {
+              const int iw = ow * s + kw - left;
+              if (iw >= 0 && iw < g.in_w) yr[ow] += wv * xr[iw];
+            }
+          }
+        }
+    }
+    const float bias = L.b.empty() ? 0.0f : L.b[size_t(o)];
+    const bool bn = !L.bn[0].empty();
+    const float scale = bn ? L.bn[0][size_t(o)] / std::sqrt(L.bn[3][size_t(o)] + L.eps) : 1.0f;
+    const float mean = bn ? L.bn[2][size_t(o)] : 0.0f, shift = bn ? L.bn[1][size_t(o)] : 0.0f;
+    for (size_t i = 0; i < out_plane; ++i) {
+      float v = yo[i] + bias;
+      if (bn) v = (v - mean) * scale + shift;
+      if (g.relu) v = std::max(v, 0.0f);
+      yo[i] = v;
+    }
+  }
 }
 
 template <typename T>
@@ -699,38 +771,74 @@ struct AneNodeComputeInfo : OrtNodeComputeInfo {
   }
 
   // Rebuilds the program from the parameter tensors the session supplies.
+  // Parameters of the claimed shapes that the engine cannot take (outside
+  // fp16, a fold that overflows or erases a coefficient, a compiler refusal)
+  // switch the kernel to the float32 CPU path instead of failing the run.
   static OrtStatus* Respecialize(FusedKernel* k, OrtKernelContext* ctx) {
     std::vector<ConvLayer> layers;
+    std::vector<CpuLayer> cpu;
+    std::string reject;
     for (const LayerRecipe& r : k->recipe) {
-      ParsedConv pc;
-      pc.layer = r.geometry;
-      pc.wdims = r.wdims;
-      FloatTensor wt, bt;
+      CpuLayer c;
+      c.g = r.geometry;
+      FloatTensor wt, bt, p[4];
       RETURN_IF_STATUS(ParamFloats(k, ctx, r.w, &wt));
       if (r.b >= 0) RETURN_IF_STATUS(ParamFloats(k, ctx, r.b, &bt));
-      if (!ConvParamsValid(pc, wt.dims, r.b >= 0 ? &bt : nullptr) || !InHalfRange(wt.data) ||
-          (r.b >= 0 && !InHalfRange(bt.data)))
+      ParsedConv pc;
+      static_cast<ConvGeometry&>(pc.layer) = r.geometry;
+      pc.wdims = r.wdims;
+      if (!ConvParamsValid(pc, wt.dims, r.b >= 0 ? &bt : nullptr))
         return Fail(k->ort, k->name + ": session Conv parameters do not fit the compiled layer");
-      pc.w = std::move(wt.data);
-      pc.b = std::move(bt.data);
       if (r.bn[0] >= 0) {
-        FloatTensor p[4];
         for (int i = 0; i < 4; ++i) RETURN_IF_STATUS(ParamFloats(k, ctx, r.bn[i], &p[i]));
-        if (!ApplyBatchNorm(&pc, p, r.eps))
-          return Fail(k->ort, k->name + ": session BatchNormalization parameters cannot be folded in fp16");
+        if (!BnParamsValid(p, r.geometry.cout))
+          return Fail(k->ort, k->name + ": session BatchNormalization parameters do not fit the compiled layer");
       }
-      Finalize(&pc);
-      layers.push_back(std::move(pc.layer));
+      if (reject.empty()) {
+        if (!InHalfRange(wt.data) || (r.b >= 0 && !InHalfRange(bt.data))) {
+          reject = "Conv parameters outside the fp16 range";
+        } else {
+          pc.w = wt.data;
+          pc.b = bt.data;
+          if (r.bn[0] >= 0 && !ApplyBatchNorm(&pc, p, r.eps)) {
+            reject = "BatchNormalization cannot be folded in fp16";
+          } else {
+            Finalize(&pc);
+            layers.push_back(std::move(pc.layer));
+          }
+        }
+      }
+      c.w = std::move(wt.data);
+      c.b = std::move(bt.data);
+      if (r.bn[0] >= 0)
+        for (int i = 0; i < 4; ++i) c.bn[i] = std::move(p[i].data);
+      c.eps = r.eps;
+      cpu.push_back(std::move(c));
     }
-    Package pkg;
-    std::unique_ptr<Program> program;
-    uint32_t in_surface = 0, out_surface = 0;
-    RETURN_IF_STATUS(BuildProgram(*k, layers, &pkg, &program, &in_surface, &out_surface));
-    k->pkg = std::move(pkg);
-    k->program = std::move(program);
-    k->in_surface = in_surface;
-    k->out_surface = out_surface;
-    Log("%s: rebuilt from the session's initializers (cache %s)", k->name.c_str(), k->pkg.key.substr(0, 16).c_str());
+    if (reject.empty()) {
+      Package pkg;
+      std::string msg;
+      switch (CompileChain(k->cfg, layers, &pkg, &msg)) {
+        case CompileStatus::kOk: {
+          k->program.reset();
+          k->pkg = std::move(pkg);
+          k->cpu = false;
+          std::vector<CpuLayer>().swap(k->cpu_layers);
+          Log("%s: rebuilt from the session's initializers (cache %s)", k->name.c_str(),
+              k->pkg.key.substr(0, 16).c_str());
+          return nullptr;
+        }
+        case CompileStatus::kRefused:
+          reject = "compiler refused the program: " + msg;
+          break;
+        case CompileStatus::kError:
+          return Fail(k->ort, "Compile " + k->name + ": " + msg);
+      }
+    }
+    k->program.reset();
+    k->cpu = true;
+    k->cpu_layers = std::move(cpu);
+    Log("%s: the session's initializers run on the CPU (%s)", k->name.c_str(), reject.c_str());
     return nullptr;
   }
 
@@ -767,6 +875,29 @@ struct AneNodeComputeInfo : OrtNodeComputeInfo {
     return nullptr;
   }
 
+  // Runs the chain on the CPU from the kernel's float32 layers.
+  static void RunOnCpu(const FusedKernel* k, const void* src, void* dst) {
+    const ConvGeometry& gi = k->cpu_layers.front().g;
+    const size_t n = size_t(gi.cin) * gi.in_h * gi.in_w;
+    std::vector<float> x(n), y;
+    if (k->type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+      const uint16_t* h = static_cast<const uint16_t*>(src);
+      for (size_t i = 0; i < n; ++i) x[i] = HalfToFloat(h[i]);
+    } else {
+      std::memcpy(x.data(), src, n * sizeof(float));
+    }
+    for (const CpuLayer& L : k->cpu_layers) {
+      ConvOnCpu(L, x, &y);
+      x.swap(y);
+    }
+    if (k->type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+      uint16_t* h = static_cast<uint16_t*>(dst);
+      for (size_t i = 0; i < x.size(); ++i) h[i] = FloatToHalf(x[i]);
+    } else {
+      std::memcpy(dst, x.data(), x.size() * sizeof(float));
+    }
+  }
+
   static OrtStatus* ORT_API_CALL ComputeImpl(OrtNodeComputeInfo*, void* state, OrtKernelContext* ctx) noexcept {
     FusedKernel* k = static_cast<FusedKernel*>(state);
     const OrtApi* ort = k->ort;
@@ -786,17 +917,26 @@ struct AneNodeComputeInfo : OrtNodeComputeInfo {
 
       std::lock_guard<std::mutex> lock(k->mu);
       RETURN_IF_STATUS(VerifyParams(k, ctx));
-      const SurfaceLayout& li = k->pkg.input;
-      const SurfaceLayout& lo = k->pkg.output;
-      if (dims != std::vector<int64_t>{1, li.c, li.h, li.w}) return Fail(ort, k->name + ": input shape changed");
+      const ConvGeometry& gi = k->recipe.front().geometry;
+      const ConvGeometry& go = k->recipe.back().geometry;
+      if (dims != std::vector<int64_t>{1, gi.cin, gi.in_h, gi.in_w}) return Fail(ort, k->name + ": input shape changed");
       const void* src = nullptr;
       RETURN_IF_STATUS(ort->GetTensorData(in, &src));
-      const int64_t out_dims[4] = {1, lo.c, lo.h, lo.w};
+      const int64_t out_dims[4] = {1, go.cout, go.out_h, go.out_w};
       OrtValue* out = nullptr;
       RETURN_IF_STATUS(ort->KernelContext_GetOutput(ctx, 0, out_dims, 4, &out));
       void* dst = nullptr;
       RETURN_IF_STATUS(ort->GetTensorMutableData(out, &dst));
+      if (k->cpu) {
+        RunOnCpu(k, src, dst);
+        k->runs.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+      }
+      // The first engine run loads the program the parameters selected.
+      if (!k->program) RETURN_IF_STATUS(LoadProgram(k));
 
+      const SurfaceLayout& li = k->pkg.input;
+      const SurfaceLayout& lo = k->pkg.output;
       uint8_t* in_surface = k->program->data(k->in_surface);
       const uint8_t* out_surface = k->program->data(k->out_surface);
       if (k->type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
@@ -1087,9 +1227,7 @@ struct AneEp : OrtEp {
     if (!found) return Fail(ort, k->name + ": activation input not found on the fused node");
     for (const ParsedConv& pc : chain) {
       LayerRecipe r;
-      r.geometry = pc.layer;
-      r.geometry.weight.clear();
-      r.geometry.bias.clear();
+      r.geometry = static_cast<const ConvGeometry&>(pc.layer);
       r.wdims = pc.wdims;
       RETURN_IF_STATUS(AddParam(g, k.get(), fnames, pc.params.w, &r.w));
       if (pc.params.b) RETURN_IF_STATUS(AddParam(g, k.get(), fnames, pc.params.b, &r.b));
@@ -1100,11 +1238,14 @@ struct AneEp : OrtEp {
       k->recipe.push_back(std::move(r));
     }
 
-    RETURN_IF_STATUS(BuildProgram(*k, layers, &k->pkg, &k->program, &k->in_surface, &k->out_surface));
-    Log("compiled %s: %zu layers, %u tasks, in %dx%dx%d out %dx%dx%d, %s surfaces, cache %s",
-        k->name.c_str(), layers.size(), k->pkg.tasks, k->pkg.input.c, k->pkg.input.h, k->pkg.input.w,
-        k->pkg.output.c, k->pkg.output.h, k->pkg.output.w, k->program->mapped() ? "mapped" : "copied",
-        k->pkg.key.substr(0, 16).c_str());
+    // The device load waits for the first run, which may select a different
+    // package when the session replaced initializers.
+    std::string msg;
+    if (CompileChain(k->cfg, layers, &k->pkg, &msg) != CompileStatus::kOk)
+      return Fail(ort, "Compile " + k->name + ": " + msg);
+    Log("compiled %s: %zu layers, %u tasks, in %dx%dx%d out %dx%dx%d, cache %s", k->name.c_str(), layers.size(),
+        k->pkg.tasks, k->pkg.input.c, k->pkg.input.h, k->pkg.input.w, k->pkg.output.c, k->pkg.output.h,
+        k->pkg.output.w, k->pkg.key.substr(0, 16).c_str());
     auto compute = std::make_unique<AneNodeComputeInfo>(k);
     kernels.push_back(k);
     *info = compute.release();
@@ -1222,6 +1363,13 @@ class AneEpFactory : public OrtEpFactory {
     return Guard(self->ort_, [&]() -> OrtStatus* {
       const OrtApi* ort = self->ort_;
       if (num_devices != 1) return Fail(ort, "AppleANE drives exactly one ANE device");
+      // An EP that generates EPContext claims no nodes (GetCapability), so it
+      // needs no compiler or cache and must not fail for want of them.
+      const bool context_enable = self->ConfigEntry(so, "ep.context_enable") == "1";
+      if (context_enable) {
+        *ep = new AneEp(ort, self->ep_api_, self, self->device, CompilerConfig{}, true, logger);
+        return nullptr;
+      }
       CompilerConfig cfg;
       cfg.compiler = FindCompiler(self->SessionOption(so, "compiler"));
       if (cfg.compiler.empty())
@@ -1231,9 +1379,8 @@ class AneEpFactory : public OrtEpFactory {
       if (cfg.cache_dir.empty()) return Fail(ort, "no cache directory: set ep.appleane.cache_dir");
       cfg.target = CompilerTarget(self->device.chip);
       if (cfg.target.empty()) return Fail(ort, "AppleANE: no supported ANE device");
-      const bool context_enable = self->ConfigEntry(so, "ep.context_enable") == "1";
       Log("compiler %s target %s cache %s", cfg.compiler.c_str(), cfg.target.c_str(), cfg.cache_dir.c_str());
-      *ep = new AneEp(ort, self->ep_api_, self, self->device, std::move(cfg), context_enable, logger);
+      *ep = new AneEp(ort, self->ep_api_, self, self->device, std::move(cfg), false, logger);
       return nullptr;
     });
   }

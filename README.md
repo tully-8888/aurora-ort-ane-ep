@@ -23,8 +23,10 @@ ONNX Runtime 1.32 (in `third_party/onnxruntime`) and loaded at run time with
 Each candidate chain is compiled once by `mil-hwxc` while ONNX Runtime asks
 for capabilities. Layers the compiler refuses stay with the next execution
 provider (normally CPU), and so do all other nodes. The compiler's own
-refusal (exit code 65) is cached as well, so later sessions do not ask again;
-a crash, a signal or an I/O failure is not cached and is retried next time.
+refusal (exit code 65 with target-rule diagnostics such as
+`h17.outside-parity-envelope`) is cached as well, so later sessions do not ask
+again; a crash, a signal, an I/O failure or a model loading error (such as
+`ane.model.missing-blob`) is not cached and is retried next time.
 
 ## Build
 
@@ -65,9 +67,12 @@ reports it as an NPU.
    runs `mil-hwxc --target H17 --schedule linked` (`per-op` for one layer).
 2. The package lands in `<cache>/<sha256>/`. The key covers the compiler
    binary, target, schedule, MIL text and weights.
-3. The EP builds the load sections from the HWX and calls
+3. A cached package is used only when its HWX parses, has the size the
+   manifest gives, and its tensor descriptors match the manifest dimensions
+   and strides; anything else is rebuilt.
+4. On the first run the EP builds the load sections from the HWX and calls
    `DRM_IOCTL_ANE_H16_LOAD` on its own open file of the accel node.
-4. Each run packs the input to fp16 in the surface layout of the package
+5. Each run packs the input to fp16 in the surface layout of the package
    manifest, calls `DRM_IOCTL_ANE_H16_EXEC` (in place on mmapped surfaces when
    the driver offers them), and unpacks the fp16 output to the ONNX tensor.
 
@@ -77,7 +82,10 @@ reports it as an NPU.
   node and session needs its own load, so the EP offers no H16 device.
 - Weights stay inputs of the fused node. When a session replaces one with
   `AddInitializer`, the first run sees the different tensor and rebuilds the
-  program from it.
+  program from it. When the replacement does not fit fp16 (or a folded
+  BatchNormalization coefficient would overflow or round to zero), or the
+  compiler refuses it, that fused node runs Conv, BatchNormalization and Relu
+  unfused in float32 on the CPU instead.
 - EPContext generation (`ep.context_enable=1`) is not supported: such a
   session leaves every node to the next execution provider.
 - fp16 on the engine: expect a relative L2 error near 1e-3 against fp32.
